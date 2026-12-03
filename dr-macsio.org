@@ -1,0 +1,1131 @@
+#+title: Dr. Macsio: an emacs knockoff of Dr. Mario
+
+We'll use Gamegrid to generate a Dr. Mario clone. Simple and straightforward. LOL.
+
+I found some nice explainers for gamegrid:
+https://vannilla.org/write/1533394929/article.html
+https://vannilla.org/write/1533740728/article.html
+https://vannilla.org/write/1533913392/article.html
+https://vannilla.org/write/1535488871/article.html
+
+* Setup
+
+#+BEGIN_SRC elisp
+  (require 'gamegrid)
+
+  (defconst dr-macsio-game-buffer-name "*dr-macsio*"
+    "Name of the game buffer.")
+
+  (defconst dr-macsio-dir
+    (concat (file-name-directory (or load-file-name buffer-file-name)) "dr-macsio-sprites/")
+    "Directory containing `dr-macsio' and its sprite assets.")
+
+  (defconst dr-macsio-pill-xbm
+  (expand-file-name "pill.xbm" dr-macsio-dir)
+  "Path to the 16x16 pill XBM sprite.")
+
+  (defconst dr-macsio-virus-xbm
+    (expand-file-name "virus.xbm" dr-macsio-dir)
+    "Path to the 16x16 virus XBM sprite.")
+
+  (defconst dr-macsio-starburst-xbm
+    (expand-file-name "starburst.xbm" dr-macsio-dir)
+    "Path to the 16x16 starburst XBM sprite shown while cells are clearing.")
+
+  (defconst dr-macsio-pill-up-xbm
+    (expand-file-name "pill_up.xbm" dr-macsio-dir)
+    "Path to the 16x16 XBM sprite for a pill half with its partner above.")
+
+  (defconst dr-macsio-pill-left-xbm
+    (expand-file-name "pill_left.xbm" dr-macsio-dir)
+    "Path to the 16x16 XBM sprite for a pill half with its partner to the left.")
+
+  (defconst dr-macsio-pill-down-xbm
+    (expand-file-name "pill_down.xbm" dr-macsio-dir)
+    "Path to the 16x16 XBM sprite for a pill half with its partner below.")
+
+  (defconst dr-macsio-pill-right-xbm
+    (expand-file-name "pill_right.xbm" dr-macsio-dir)
+    "Path to the 16x16 XBM sprite for a pill half with its partner to the right.")
+
+  (defconst dr-macsio-game-tick (/ 1.0 30.0)
+    "Time interval between ticks.")
+
+  (defconst dr-macsio-clear-delay 15
+    "Number of ticks the clearing animation lasts.")
+
+  (defconst dr-macsio-settle-delay 10
+    "Number of ticks between passes of the settle run.")
+
+  (defcustom dr-macsio-buffer-width 30
+    "Width of used portion of buffer."
+    :type 'natnum)
+
+  (defcustom dr-macsio-buffer-height 22
+    "Height of used portion of buffer."
+    :type 'natnum)
+
+  (defcustom dr-macsio-well-width 8
+    "Width of playing area."
+    :type 'natnum)
+
+  (defcustom dr-macsio-well-height 16
+    "Height of playing area."
+    :type 'natnum)
+
+  (defcustom dr-macsio-virus-count 4
+    "Number of viruses to put in the well at the start of a game.
+Viruses currently only go in the bottom row, so at most
+`dr-macsio-well-width' are created."
+    :type 'natnum)
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-virus-count
+
+** Keybindings and mode
+
+#+BEGIN_SRC elisp
+  (defvar-keymap dr-macsio-mode-map
+    :doc "Keymap for Dr. Macsio (game in progress)."
+    :name 'dr-macsio-mode-map
+    "n"   #'dr-macsio-start-game
+    "q"   #'dr-macsio-end-game
+    "p"   #'dr-macsio-pause-game
+
+    "SPC" #'dr-macsio-move-bottom
+    "z" #'dr-macsio-rotate-next
+    "c" #'dr-macsio-rotate-prev
+
+    "<left>" #'dr-macsio-move-left
+    "<right>" #'dr-macsio-move-right
+    "<down>" #'dr-macsio-move-down
+    "<up>" #'dr-macsio-rotate-prev)
+
+  (defvar-keymap dr-macsio-null-map
+    :doc "Keymap for Dr. Macsio (between games)."
+    :name 'dr-macsio-null-map
+    "n" #'dr-macsio-start-game
+    "q" #'quit-window)
+
+  (define-derived-mode dr-macsio-mode special-mode "Dr. Macsio"
+    "Mode for Dr. Macsio."
+    (add-hook 'kill-buffer-hook #'gamegrid-kill-timer nil t)
+    (use-local-map dr-macsio-null-map)
+    (gamegrid-init (dr-macsio-display-options)))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-mode
+
+* Gamegrid library configuration
+
+Set up for the gamegrid rendering logic.
+
+** Sprite constants
+Sprites have IDs that map to "display options" to explain how they are rendered.
+
+#+BEGIN_SRC elisp
+(defconst dr-macsio-sprite-ids--pill-min 1)
+(defconst dr-macsio-sprite-ids--pill-max 3)
+
+(defconst dr-macsio-sprite-ids--pill-red 1)
+(defconst dr-macsio-sprite-ids--pill-yellow 2)
+(defconst dr-macsio-sprite-ids--pill-blue 3)
+
+(defconst dr-macsio-sprite-ids--pill-up-min 4)
+(defconst dr-macsio-sprite-ids--pill-up-max 6)
+
+(defconst dr-macsio-sprite-ids--pill-up-red 4)
+(defconst dr-macsio-sprite-ids--pill-up-yellow 5)
+(defconst dr-macsio-sprite-ids--pill-up-blue 6)
+
+(defconst dr-macsio-sprite-ids--pill-left-min 7)
+(defconst dr-macsio-sprite-ids--pill-left-max 9)
+
+(defconst dr-macsio-sprite-ids--pill-left-red 7)
+(defconst dr-macsio-sprite-ids--pill-left-yellow 8)
+(defconst dr-macsio-sprite-ids--pill-left-blue 9)
+
+(defconst dr-macsio-sprite-ids--pill-down-min 10)
+(defconst dr-macsio-sprite-ids--pill-down-max 12)
+
+(defconst dr-macsio-sprite-ids--pill-down-red 10)
+(defconst dr-macsio-sprite-ids--pill-down-yellow 11)
+(defconst dr-macsio-sprite-ids--pill-down-blue 12)
+
+(defconst dr-macsio-sprite-ids--pill-right-min 13)
+(defconst dr-macsio-sprite-ids--pill-right-max 15)
+
+(defconst dr-macsio-sprite-ids--pill-right-red 13)
+(defconst dr-macsio-sprite-ids--pill-right-yellow 14)
+(defconst dr-macsio-sprite-ids--pill-right-blue 15)
+
+(defconst dr-macsio-sprite-ids--virus-min 16)
+(defconst dr-macsio-sprite-ids--virus-max 18)
+
+(defconst dr-macsio-sprite-ids--virus-red 16)
+(defconst dr-macsio-sprite-ids--virus-yellow 17)
+(defconst dr-macsio-sprite-ids--virus-blue 18)
+
+(defconst dr-macsio-sprite-ids--blank 19)
+(defconst dr-macsio-sprite-ids--wall 20)
+
+(defconst dr-macsio-sprite-ids--starburst-min 21)
+(defconst dr-macsio-sprite-ids--starburst-max 23)
+
+(defconst dr-macsio-sprite-ids--starburst-red 21)
+(defconst dr-macsio-sprite-ids--starburst-yellow 22)
+(defconst dr-macsio-sprite-ids--starburst-blue 23)
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-sprite-ids--starburst-blue
+
+** Display options
+#+BEGIN_SRC elisp
+  (defconst dr-macsio-tty-colors '("red" "yellow" "blue")
+    "Virus colors for TTY display mode.")
+
+  (defconst dr-macsio-x-colors '([1 0 0] [1 1 0] [0 0 1])
+    "Virus colors for X display mode.")
+
+  (defun dr-macsio-colored-glyph (xbm-file rgb)
+    "Generate a colored XBM glyph with the specified colors."
+    (let* ((hex (apply #'format "#%02x%02x%02x"
+  		    (mapcar (lambda (c) (round (* c 255))) rgb)))
+  	(target-px (gamegrid-calculate-glyph-size))
+  	(scale (/ (float target-px) 16.0)))
+      `((:type xbm
+  	     :file ,xbm-file
+  	     :foreground ,hex
+  	     :scale ,scale
+  	     :ascent center))))
+
+  (defconst space-char 32
+    "Character code for the space.")
+
+  (defconst dr-macsio-sprite-options--blank
+    `(((glyph colorize)
+       (t ,space-char))
+      ((color-x color-x)
+       (mono-x mono-x)
+       (color-tty color-tty))
+      (((glyph color-x) [0 0 0])
+       (color-tty "black"))))
+
+  (defconst dr-macsio-sprite-options--wall
+    '(((glyph colorize)
+        (t ?+))
+       ((color-x color-x)
+        (mono-x mono-x)
+        (color-tty mono-tty))
+       (((glyph color-x) [0.5 0.5 0.5])
+        (color-tty "gray"))))
+
+  (defun dr-macsio-sprite-options-for-pill (color &optional xbm-file)
+    "Display options for a pill. COLOR is 0=red, 1-yellow, 2=blue.
+XBM-FILE is the sprite to use, defaulting to `dr-macsio-pill-xbm'."
+    `(((glyph ,(dr-macsio-colored-glyph (or xbm-file dr-macsio-pill-xbm)
+  					(nth color dr-macsio-x-colors)))
+       (t ?#))
+      ((color-x color-x)
+       (mono-x mono-x)
+       (color-tty color-tty))
+      (((glyph color-x) ,(nth color dr-macsio-x-colors))
+       (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+  (defun dr-macsio-sprite-options-for-virus (color)
+    "Display options for a virus. COLOR is 0=red, 1-yellow, 2=blue."
+    `(((glyph ,(dr-macsio-colored-glyph dr-macsio-virus-xbm
+  				      (nth color dr-macsio-x-colors)))
+       (t ?*))
+      ((color-x color-x)
+       (mono-x mono-x)
+       (color-tty color-tty))
+      (((glyph color-x) ,(nth color dr-macsio-x-colors))
+       (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+
+  (defun dr-macsio-sprite-options-for-text (_char)
+    "Display options for drawing the capital letter _CHAR in white.
+Letters use their character code as their sprite ID. The glyph slot is nil,
+so the character itself is what gets displayed."
+    `(nil
+      ((color-x color-x)
+       (mono-x mono-x)
+       (color-tty color-tty))
+      (((glyph color-x) [1 1 1])
+       (color-tty "white"))))
+
+  (defun dr-macsio-display-options ()
+    "Configure how the grid is displayed."
+    (let ((vec (make-vector 256 nil)))
+      (dotimes (c 256)
+        (aset vec c
+  	    (cond ((= c dr-macsio-sprite-ids--blank)
+  		   dr-macsio-sprite-options--blank)
+  		  ((= c dr-macsio-sprite-ids--wall)
+  		   dr-macsio-sprite-options--wall)
+  		  ((and (>= c dr-macsio-sprite-ids--pill-min) (<= c dr-macsio-sprite-ids--pill-max))
+  		   (dr-macsio-sprite-options-for-pill (- c dr-macsio-sprite-ids--pill-min)))
+  		  ((<= dr-macsio-sprite-ids--pill-up-min c dr-macsio-sprite-ids--pill-up-max)
+  		   (dr-macsio-sprite-options-for-pill
+  		    (- c dr-macsio-sprite-ids--pill-up-min) dr-macsio-pill-up-xbm))
+  		  ((<= dr-macsio-sprite-ids--pill-left-min c dr-macsio-sprite-ids--pill-left-max)
+  		   (dr-macsio-sprite-options-for-pill
+  		    (- c dr-macsio-sprite-ids--pill-left-min) dr-macsio-pill-left-xbm))
+  		  ((<= dr-macsio-sprite-ids--pill-down-min c dr-macsio-sprite-ids--pill-down-max)
+  		   (dr-macsio-sprite-options-for-pill
+  		    (- c dr-macsio-sprite-ids--pill-down-min) dr-macsio-pill-down-xbm))
+  		  ((<= dr-macsio-sprite-ids--pill-right-min c dr-macsio-sprite-ids--pill-right-max)
+  		   (dr-macsio-sprite-options-for-pill
+  		    (- c dr-macsio-sprite-ids--pill-right-min) dr-macsio-pill-right-xbm))
+  		  ((and (>= c dr-macsio-sprite-ids--virus-min) (<= c dr-macsio-sprite-ids--virus-max))
+  		   (dr-macsio-sprite-options-for-virus (- c dr-macsio-sprite-ids--virus-min)))
+  		  ((<= dr-macsio-sprite-ids--starburst-min c dr-macsio-sprite-ids--starburst-max)
+  		   (dr-macsio-sprite-options-for-pill
+  		    (- c dr-macsio-sprite-ids--starburst-min) dr-macsio-starburst-xbm))
+  		  ((<= ?A c ?Z)
+  		   (dr-macsio-sprite-options-for-text c))
+  		  (t '(nil nil nil)))))
+      vec))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-display-options
+
+
+* Game logic
+** Game state
+#+BEGIN_SRC elisp
+  (defvar-local dr-macsio-piece-x 0)
+  (defvar-local dr-macsio-piece-y 0)
+  (defvar-local dr-macsio-piece-rot 0)
+  (defvar-local dr-macsio-piece-color '(0 . 1))
+  (defvar-local dr-macsio-frames-per-drop 20)
+  (defvar-local dr-macsio-remaining-drop-frames 0)
+  (defvar-local dr-macsio-inputs nil)
+  (defvar-local dr-macsio-game-state 'playing
+    "Current state of the game: `playing', `clearing', `settling' or `gameover'.
+While `clearing', cleared cells show a starburst. While `settling', loose
+pills fall. The player has no control in either.
+In `gameover' the timer is stopped until a new game starts.")
+  (defvar-local dr-macsio-viruses-in-well 0
+    "Number of viruses still in the well.")
+  (defvar-local dr-macsio-clear-timer 0
+    "Ticks remaining until the clearing animation ends.")
+  (defvar-local dr-macsio-settle-timer 0
+    "Ticks remaining until the next settle pass.")
+  (defvar-local dr-macsio-things-in-well nil
+    "Contents of each cell of the well, as a flat vector of
+`dr-macsio-well-width' x `dr-macsio-well-height' entries, indexed by
+(+ (* y dr-macsio-well-width) x) with x, y relative to the well interior.
+A cell holds nil when empty, or the sprite ID of the thing sitting there.")
+
+  (defun dr-macsio-make-empty-well ()
+    "Return a fresh, empty well-contents vector."
+    (make-vector (* dr-macsio-well-width dr-macsio-well-height) nil))
+
+  (defvar-local dr-macsio-connections-in-well nil
+    "Link direction of each cell of the well, indexed like `dr-macsio-things-in-well'.
+0 = not linked, 1 = linked right, 2 = up, 3 = left, 4 = down.")
+
+  (defconst dr-macsio-connection-directions '(right up left down)
+    "Direction named by link codes 1-4 (subtract 1 to index).")
+
+  (defconst dr-macsio-connection-offsets '((0 . 0) (1 . 0) (0 . -1) (-1 . 0) (0 . 1))
+    "(DX . DY) to the linked cell, indexed by link code.")
+
+  (defun dr-macsio-make-empty-connections ()
+    "Return a fresh connections vector with nothing linked."
+    (make-vector (* dr-macsio-well-width dr-macsio-well-height) 0))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-make-empty-connections
+
+** Setup
+
+#+BEGIN_SRC elisp
+  (defun dr-macsio-start-game ()
+  	"Start game."
+  	(interactive)
+  	(unless (string= (buffer-name (current-buffer)) dr-macsio-game-buffer-name)
+  	  (error (concat "To start a new game, switch to the " dr-macsio-game-buffer-name "buffer.")))
+  	(gamegrid-kill-timer)
+  	(dr-macsio-init-buffer)
+  	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
+  	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
+  	(dr-macsio-put-viruses-in-well)
+  	(setq dr-macsio-inputs nil)
+  	(setq dr-macsio-game-state 'playing)
+  	(setq dr-macsio-settle-timer 0)
+  	(use-local-map dr-macsio-mode-map)
+  	(dr-macsio-drop-new-piece)
+  	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+  (defun dr-macsio-init-buffer ()
+    "Initialize the game state in the buffer."
+    (gamegrid-init-buffer dr-macsio-buffer-width
+  			dr-macsio-buffer-height
+  			32)
+    (dotimes (y dr-macsio-buffer-height)
+      (dotimes (x dr-macsio-buffer-width)
+        (gamegrid-set-cell x y dr-macsio-sprite-ids--blank)))
+    (dotimes (y dr-macsio-well-height)
+      (gamegrid-set-cell 0 y dr-macsio-sprite-ids--wall)
+      (gamegrid-set-cell (1+ dr-macsio-well-width) y dr-macsio-sprite-ids--wall))
+    (dotimes (x (+ 2 dr-macsio-well-width))
+      (gamegrid-set-cell x dr-macsio-well-height dr-macsio-sprite-ids--wall)))
+
+  (defun dr-macsio-put-viruses-in-well ()
+    "Put `dr-macsio-virus-count' viruses in random cells of the bottom row.
+Each virus gets a random color, avoiding colors that would complete a run
+of 4 and clear immediately."
+    (let ((y (1- dr-macsio-well-height))
+  	(columns (number-sequence 1 dr-macsio-well-width)))
+      (setq dr-macsio-viruses-in-well (min dr-macsio-virus-count dr-macsio-well-width))
+      (dotimes (_ dr-macsio-viruses-in-well)
+        (let* ((x (nth (random (length columns)) columns))
+  	     (start (random 3))
+  	     (index (dr-macsio-well-index x y)))
+  	(setq columns (delq x columns))
+  	(catch 'placed
+  	  (dotimes (i 3)
+  	    (aset dr-macsio-things-in-well index
+  		  (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
+  	    ;; Viruses never connect to anything.
+  	    (aset dr-macsio-connections-in-well index 0)
+  	    (when (< (length (dr-macsio-run-through x y 1 0)) 4)
+  	      (throw 'placed t))))))))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-put-viruses-in-well
+
+
+** Input handlers
+#+BEGIN_SRC emacs-lisp
+  (defun dr-macsio-rotate-prev ()
+    "Rotate pill counterclockwise."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((rot . -1)))))
+
+  (defun dr-macsio-rotate-next ()
+    "Rotate pill clockwise."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((rot . 1)))))
+
+  (defun dr-macsio-move-left ()
+    "Move the pill one column left."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((move -1)))))
+
+  (defun dr-macsio-move-right ()
+    "Move the pill one column right."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((move 1)))))
+
+  (defun dr-macsio-move-down ()
+    "Step the pill down one row immediately."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((down)))))
+
+  (defun dr-macsio-move-bottom ()
+    "Drop the pill straight to the bottom of the well."
+    (interactive)
+    (setq dr-macsio-inputs (append dr-macsio-inputs '((bottom)))))
+
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-move-bottom
+
+** Main loop
+
+#+BEGIN_SRC elisp
+  (defun dr-macsio-update (buffer)
+    "Tick update loop."
+    (with-current-buffer buffer
+      (dr-macsio-plot-well)
+      (cond
+       ((eq dr-macsio-game-state 'clearing)
+        (dr-macsio-update-clearing))
+       ((eq dr-macsio-game-state 'settling)
+        (dr-macsio-settle-well))
+       ((eq dr-macsio-game-state 'playing)
+        (dr-macsio-plot-piece)
+        (dr-macsio-update-piece)))))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-update
+
+** Rendering functions
+#+BEGIN_SRC elisp
+  (defun dr-macsio-pill-sprite-for-color (color)
+    "Get sprite for color"
+    (nth color `(,dr-macsio-sprite-ids--pill-red
+  	       ,dr-macsio-sprite-ids--pill-yellow
+  	       ,dr-macsio-sprite-ids--pill-blue)))
+
+  (defun dr-macsio-plot-well ()
+    "Plot the contents of the well."
+    (dotimes (x dr-macsio-well-width)
+      (dotimes (y dr-macsio-well-height)
+        (let ((index (dr-macsio-well-index (1+ x) y)))
+  	(gamegrid-set-cell (1+ x) y
+  			   (dr-macsio-well-cell-sprite
+  			    (aref dr-macsio-things-in-well index)
+  			    (aref dr-macsio-connections-in-well index)))))))
+
+  (defun dr-macsio-well-cell-sprite (thing link)
+    "Sprite for a well cell holding THING (a sprite ID or nil) with LINK code.
+Pills use the variant that points toward their linked half; anything else
+is drawn as stored."
+    (cond
+     ((null thing) dr-macsio-sprite-ids--blank)
+     ((and (<= dr-macsio-sprite-ids--pill-min thing dr-macsio-sprite-ids--pill-max)
+  	 (/= link 0))
+      (dr-macsio-directional-pill-sprite
+       (dr-macsio-sprite-color thing)
+       (nth (1- link) dr-macsio-connection-directions)))
+     (t thing)))
+
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-well-cell-sprite
+
+*** Current pill plotting.
+
+While a pill is dropping, each half is drawn with the sprite variant that points
+toward the other half. The tail sits at the head position offset by the
+rotation (0 = right, 1 = up, 2 = left, 3 = down), so the head uses the variant
+for that direction and the tail uses the opposite one.
+
+#+BEGIN_SRC elisp
+  (defconst dr-macsio-head-directions '(right up left down)
+    "Direction of the pill's other half from the head, indexed by rotation.")
+
+  (defconst dr-macsio-tail-directions '(left down right up)
+    "Direction of the pill's other half from the tail, indexed by rotation.")
+
+  (defun dr-macsio-directional-pill-sprite (color direction)
+    "Get sprite for COLOR whose other half is in DIRECTION.
+DIRECTION is one of `up', `left', `down' or `right'."
+    (+ color
+       (cond
+        ((eq direction 'up) dr-macsio-sprite-ids--pill-up-min)
+        ((eq direction 'left) dr-macsio-sprite-ids--pill-left-min)
+        ((eq direction 'down) dr-macsio-sprite-ids--pill-down-min)
+        ((eq direction 'right) dr-macsio-sprite-ids--pill-right-min)
+        (t (error "Unknown pill direction %s" direction)))))
+
+  (defun dr-macsio-plot-piece ()
+    "Plot the current piece."
+    (let* ((rot dr-macsio-piece-rot)
+  	 (head-x dr-macsio-piece-x)
+  	 (head-y dr-macsio-piece-y)
+  	 (tail-pos (dr-macsio-get-pill-tail-pos head-x head-y rot))
+  	 (tail-x (car tail-pos))
+  	 (tail-y (cdr tail-pos)))
+      (gamegrid-set-cell head-x head-y
+  		       (dr-macsio-directional-pill-sprite
+  			(car dr-macsio-piece-color)
+  			(nth rot dr-macsio-head-directions)))
+      (gamegrid-set-cell tail-x tail-y
+  		       (dr-macsio-directional-pill-sprite
+  			(cdr dr-macsio-piece-color)
+  			(nth rot dr-macsio-tail-directions)))))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-plot-piece
+
+** Pill motion
+
+It very much matters how pills connect to each other because horizontal supports
+can be cut by a clear and trigger a combo pill-fall.
+- We'll want sprites for that
+- in addition to a field of state tracking pill (and virus) color, we want a
+  second one tracking pill orientation.
+
+*On clearing*
+When a pill sticks, only the rows and columns through its two cells can have
+changed. For each new cell and each of the two axes, we walk outward in both
+directions while the color matches (which never looks further than needed). If
+the run, including the new cell, is 4 or more long, all of its cells are
+emptied. Clears are collected first and applied afterwards, so a pill that
+completes a row and a column at once clears both. Viruses count toward runs
+using their color, same as pills.
+
+*On rotation*
+Rotation is attempted in this order:
+1. around the head;
+2. around the tail (the tail stays put and the head moves);
+3. a half-turn in place, which swaps head and tail without moving the
+   pill, so it cannot collide with anything.
+
+#+BEGIN_SRC elisp
+  (defun dr-macsio-get-pill-tail-pos (x y rot)
+    "Given X, Y, and ROT for the pill head, get position of pill tail."
+    (cond
+     ((= rot 0) `(,(1+ x) . ,y))
+     ((= rot 1) `(,x . ,(1- y)))
+     ((= rot 2) `(,(1- x) . ,y))
+     (t `(,x . ,(1+ y)))))
+
+  (defun dr-macsio-rotate-pill (x y rot rot-dir)
+    "Rotate pill at X, Y, ROT by ROT-DIR. Return (NEW-X NEW-Y NEW-ROT)."
+    (let* ((new-rot (mod (+ rot rot-dir) 4))
+  	 (tail-pos (dr-macsio-get-pill-tail-pos x y rot))
+  	 ;; Head position that leaves the tail where it is after rotating.
+  	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+  			  (car tail-pos) (cdr tail-pos)
+  			  (mod (+ rot rot-dir 2) 4))))
+      (cond
+       ((not (dr-macsio-piece-blocked-p x y new-rot))
+        (list x y new-rot))
+       ((not (dr-macsio-piece-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
+  					new-rot))
+        (list (car pivot-tail-pos) (cdr pivot-tail-pos) new-rot))
+       (t
+        (list (car tail-pos) (cdr tail-pos) (mod (+ rot 2) 4))))))
+
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-rotate-pill
+
+** Game updates
+#+BEGIN_SRC elisp
+  (defun dr-macsio-update-piece ()
+    "Update the current piece."
+    ;; handle key inputs
+    ;; If an input landed the piece, a new piece is already in play and
+    ;; the rest of this frame's update must be skipped.
+    (unless (dr-macsio-process-inputs)
+      ;; Inputs may have moved the piece, so read its position afterwards.
+      (let ((new-x dr-macsio-piece-x)
+  	  (new-y dr-macsio-piece-y))
+        (decf dr-macsio-remaining-drop-frames)
+        (unless (> dr-macsio-remaining-drop-frames 0)
+          (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+          (incf new-y))
+        (dr-macsio-check-piece-stick new-x new-y))))
+
+  (defun dr-macsio-process-inputs ()
+    "Process all inputs in input buffer.
+Return non-nil if an input caused the current piece to land."
+    (let ((landed nil))
+      (while (and dr-macsio-inputs (not landed))
+        (let* ((cmd (pop dr-macsio-inputs))
+  	     (op (car cmd))
+  	     (args (cdr cmd)))
+  	(cond
+  	 ((eq op 'rot)
+  	  (pcase-let ((`(,x ,y ,rot) (dr-macsio-rotate-pill
+  				      dr-macsio-piece-x
+  				      dr-macsio-piece-y
+  				      dr-macsio-piece-rot
+  				      args)))
+  	    (setq dr-macsio-piece-x x
+  		  dr-macsio-piece-y y
+  		  dr-macsio-piece-rot rot)))
+  	 ((eq op 'move)
+  	  (let ((new-x (+ dr-macsio-piece-x (car args))))
+  	    (unless (dr-macsio-piece-blocked-p new-x
+  					       dr-macsio-piece-y
+  					       dr-macsio-piece-rot)
+  	      (setq dr-macsio-piece-x new-x))))
+  	 ((eq op 'bottom)
+  	  (dr-macsio-drop-piece-to-bottom)
+  	  (setq landed t))
+  	 ((eq op 'down)
+  	  ;; Force the gravity step to fire on this frame.
+  	  (setq dr-macsio-remaining-drop-frames 0))
+  	 (t (message "Unhandled %s" op)))))
+      ;; Discard any inputs that were aimed at a piece that has now landed.
+      (setq dr-macsio-inputs nil)
+      landed))
+
+  (defun dr-macsio-piece-blocked-p (x y rot)
+    "Non-nil if a pill with head at X, Y and rotation ROT would collide."
+    (let ((tail-pos (dr-macsio-get-pill-tail-pos x y rot)))
+      (or (dr-macsio-cell-blocked-p x y)
+  	(dr-macsio-cell-blocked-p (car tail-pos) (cdr tail-pos)))))
+
+  (defun dr-macsio-drop-piece-to-bottom ()
+    "Move the current piece down until it would collide, then stick it."
+    (while (not (dr-macsio-piece-blocked-p dr-macsio-piece-x
+  					 (1+ dr-macsio-piece-y)
+  					 dr-macsio-piece-rot))
+      (incf dr-macsio-piece-y))
+    (dr-macsio-stick-piece))
+
+  (defun dr-macsio-check-piece-stick (new-x new-y)
+    "Check if piece has stuck."
+    (if (dr-macsio-piece-blocked-p new-x new-y dr-macsio-piece-rot)
+        ;; Can't move there: the piece lands where it currently is.
+        (dr-macsio-stick-piece)
+      (setq dr-macsio-piece-x new-x)
+      (setq dr-macsio-piece-y new-y)))
+
+  (defun dr-macsio-well-index (x y)
+    "Index into `dr-macsio-things-in-well' for buffer cell X, Y."
+    (+ (* y dr-macsio-well-width) (1- x)))
+
+  (defun dr-macsio-cell-blocked-p (x y)
+    "Non-nil if buffer cell X, Y is outside the well or holds a stuck piece.
+Pieces never move up, so cells above the top of the well (negative Y)
+count as outside the well."
+    (cond
+     ((or (< y 0) (>= y dr-macsio-well-height)) t)
+     ((or (< x 1) (> x dr-macsio-well-width)) t)
+     (t (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
+
+  (defun dr-macsio-stick-piece ()
+    "Record the current piece in the well and drop a new one."
+    (let* ((tail-pos (dr-macsio-get-pill-tail-pos
+  		    dr-macsio-piece-x dr-macsio-piece-y dr-macsio-piece-rot))
+  	 (rot dr-macsio-piece-rot)
+  	 ;; Each cell is (X Y COLOR LINK). The head links toward the tail
+  	 ;; and vice versa; link codes are in the same order as rotations.
+  	 (cells `((,dr-macsio-piece-x ,dr-macsio-piece-y
+  		   ,(car dr-macsio-piece-color)
+  		   ,(1+ rot))
+  		  (,(car tail-pos) ,(cdr tail-pos)
+  		   ,(cdr dr-macsio-piece-color)
+  		   ,(1+ (mod (+ rot 2) 4))))))
+      (dolist (cell cells)
+        (let ((x (nth 0 cell))
+  	    (y (nth 1 cell))
+  	    (color (nth 2 cell))
+  	    (link (nth 3 cell)))
+  	(when (and (>= y 0) (< y dr-macsio-well-height))
+  	  (aset dr-macsio-things-in-well
+  		(dr-macsio-well-index x y)
+  		(dr-macsio-pill-sprite-for-color color))
+  	  (aset dr-macsio-connections-in-well
+  		(dr-macsio-well-index x y)
+  		link))))
+      (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+  					 cells))
+  	;; Something cleared: show the starbursts, then let loose pills
+  	;; fall. The next piece is dropped once settling finishes.
+  	(dr-macsio-start-clearing)
+        (dr-macsio-drop-new-piece))))
+
+  (defun dr-macsio-start-clearing ()
+    "Switch to `clearing' and lock out player control."
+    (setq dr-macsio-game-state 'clearing)
+    (setq dr-macsio-clear-timer dr-macsio-clear-delay)
+    (setq dr-macsio-inputs nil)
+    (use-local-map dr-macsio-null-map))
+
+  (defun dr-macsio-update-clearing ()
+    "Run one tick of clearing, finishing it when the delay is up."
+    (decf dr-macsio-clear-timer)
+    (unless (> dr-macsio-clear-timer 0)
+      (dr-macsio-finish-clearing)))
+
+  (defun dr-macsio-finish-clearing ()
+    "Empty the starburst cells, then end the game or start settling."
+    (dotimes (index (length dr-macsio-things-in-well))
+      (let ((thing (aref dr-macsio-things-in-well index)))
+        (when (and thing
+  		 (<= dr-macsio-sprite-ids--starburst-min thing
+  		     dr-macsio-sprite-ids--starburst-max))
+  	(aset dr-macsio-things-in-well index nil))))
+    ;; Checked here, not when the viruses are marked, so the player sees
+    ;; them clear first. (With no viruses to begin with there is no win.)
+    (if (and (> dr-macsio-virus-count 0)
+  	   (= dr-macsio-viruses-in-well 0))
+        (dr-macsio-game-over)
+      (dr-macsio-start-settling)))
+
+  (defun dr-macsio-start-settling ()
+    "Switch from `playing' to `settling' and lock out player control."
+    (setq dr-macsio-game-state 'settling)
+    (setq dr-macsio-settle-timer dr-macsio-settle-delay)
+    (setq dr-macsio-inputs nil)
+    (use-local-map dr-macsio-null-map))
+
+  (defun dr-macsio-settle-well ()
+    "Run one tick of settling: make unsupported pills fall."
+    (decf dr-macsio-settle-timer)
+    (unless (> dr-macsio-settle-timer 0)
+      (setq dr-macsio-settle-timer dr-macsio-settle-delay)
+      (let ((moved (dr-macsio-settle-pass)))
+        (if moved
+  	  ;; Falling pills may have completed a match.
+  	  (when (dr-macsio-clear-matches moved)
+  	    (dr-macsio-start-clearing))
+  	(dr-macsio-finish-settling)))))
+
+  (defun dr-macsio-well-cell-empty-p (x y)
+    "Non-nil if buffer cell X, Y is inside the well and holds nothing."
+    (and (< y dr-macsio-well-height)
+         (null (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
+
+  (defun dr-macsio-falling-cells (x y)
+    "Cells (X . Y) of the pill anchored at buffer cell X, Y if it should fall.
+Each pill has one anchor cell: a single pill is its own anchor, a horizontal
+pill is anchored at its left half, and a vertical pill at its lower half.
+Return nil if X, Y is not an anchor or the pill is supported."
+    (let* ((index (dr-macsio-well-index x y))
+  	 (thing (aref dr-macsio-things-in-well index))
+  	 (link (aref dr-macsio-connections-in-well index)))
+      (when (and thing
+  	       (<= dr-macsio-sprite-ids--pill-min thing
+  		   dr-macsio-sprite-ids--pill-max))
+        (cond
+         ;; Single pill.
+         ((= link 0)
+  	(when (dr-macsio-well-cell-empty-p x (1+ y))
+  	  `((,x . ,y))))
+         ;; Horizontal pill, anchored at its left half (linked right).
+         ((= link 1)
+  	(when (and (dr-macsio-well-cell-empty-p x (1+ y))
+  		   (dr-macsio-well-cell-empty-p (1+ x) (1+ y)))
+  	  `((,x . ,y) (,(1+ x) . ,y))))
+         ;; Vertical pill, anchored at its lower half (linked up).
+         ((= link 2)
+  	(when (dr-macsio-well-cell-empty-p x (1+ y))
+  	  `((,x . ,y) (,x . ,(1- y)))))))))
+
+  (defun dr-macsio-move-cell-down (cell)
+    "Move the contents and link of CELL, an (X . Y) pair, down one row."
+    (let ((from (dr-macsio-well-index (car cell) (cdr cell)))
+  	(to (dr-macsio-well-index (car cell) (1+ (cdr cell)))))
+      (aset dr-macsio-things-in-well to (aref dr-macsio-things-in-well from))
+      (aset dr-macsio-connections-in-well to (aref dr-macsio-connections-in-well from))
+      (aset dr-macsio-things-in-well from nil)
+      (aset dr-macsio-connections-in-well from 0)))
+
+  (defun dr-macsio-settle-pass ()
+    "Move every unsupported pill down one row. Return the new (X . Y) cells."
+    ;; Scan from the bottom up and move pills as we find them. Pills below
+    ;; have already vacated their cells, so a whole stack drops together,
+    ;; and a pill that has moved is never revisited this pass.
+    (let ((moved nil))
+      (dolist (y (number-sequence (1- dr-macsio-well-height) 0 -1))
+        (dotimes (x dr-macsio-well-width)
+  	;; A vertical pill lists its lower half first, so its upper half
+  	;; moves into the cell the lower half just left.
+  	(dolist (cell (dr-macsio-falling-cells (1+ x) y))
+  	  (dr-macsio-move-cell-down cell)
+  	  (push (cons (car cell) (1+ (cdr cell))) moved))))
+      moved))
+
+  (defun dr-macsio-finish-settling ()
+    "Return to `playing' with a new piece at the top of the well."
+    (setq dr-macsio-game-state 'playing)
+    (use-local-map dr-macsio-mode-map)
+    (dr-macsio-drop-new-piece))
+
+  (defun dr-macsio-sprite-color (sprite)
+    "Color index (0=red, 1=yellow, 2=blue) of SPRITE, or nil if it has none."
+    (cond
+     ((null sprite) nil)
+     ((<= dr-macsio-sprite-ids--pill-min sprite dr-macsio-sprite-ids--pill-max)
+      (- sprite dr-macsio-sprite-ids--pill-min))
+     ((<= dr-macsio-sprite-ids--virus-min sprite dr-macsio-sprite-ids--virus-max)
+      (- sprite dr-macsio-sprite-ids--virus-min))))
+
+  (defun dr-macsio-well-color-at (x y)
+    "Color of the thing at buffer cell X, Y, or nil if empty or out of bounds."
+    (and (<= 1 x dr-macsio-well-width)
+         (<= 0 y (1- dr-macsio-well-height))
+         (dr-macsio-sprite-color
+          (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
+
+  (defun dr-macsio-run-through (x y dx dy)
+    "Cells (X . Y) in the same-colored run through X, Y along direction DX, DY.
+Return nil if X, Y is empty."
+    (let ((color (dr-macsio-well-color-at x y))
+  	(cells nil))
+      (when color
+        (push (cons x y) cells)
+        (dolist (sign '(1 -1))
+  	(let ((cx (+ x (* sign dx)))
+  	      (cy (+ y (* sign dy))))
+  	  (while (eql (dr-macsio-well-color-at cx cy) color)
+  	    (push (cons cx cy) cells)
+  	    (setq cx (+ cx (* sign dx))
+  		  cy (+ cy (* sign dy)))))))
+      cells))
+
+  (defun dr-macsio-clear-matches (positions)
+    "Mark runs of 4+ same-colored cells passing through POSITIONS as cleared.
+POSITIONS is a list of (X . Y) buffer cells that just changed. Cleared cells
+become starbursts until `dr-macsio-finish-clearing' empties them. Return
+non-nil if anything was cleared."
+    (let ((to-clear nil))
+      (dolist (pos positions)
+        (dolist (dir '((1 . 0) (0 . 1)))
+  	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
+  					  (car dir) (cdr dir))))
+  	  (when (>= (length run) 4)
+  	    (setq to-clear (append run to-clear))))))
+      ;; Clear only after all checks so a clear can't hide a match.
+      (dolist (cell to-clear)
+        (let* ((index (dr-macsio-well-index (car cell) (cdr cell)))
+  	     (offset (nth (aref dr-macsio-connections-in-well index)
+  			  dr-macsio-connection-offsets))
+  	     (partner-x (+ (car cell) (car offset)))
+  	     (partner-y (+ (cdr cell) (cdr offset))))
+  	;; A cell can be in `to-clear' twice (row and column). The second
+  	;; time it is already a starburst, which has no color, so each
+  	;; virus is counted once.
+  	(let* ((thing (aref dr-macsio-things-in-well index))
+  	       (color (dr-macsio-sprite-color thing)))
+  	  (when color
+  	    (when (<= dr-macsio-sprite-ids--virus-min thing
+  		      dr-macsio-sprite-ids--virus-max)
+  	      (decf dr-macsio-viruses-in-well))
+  	    (aset dr-macsio-things-in-well index
+  		  (+ dr-macsio-sprite-ids--starburst-min color))))
+  	(aset dr-macsio-connections-in-well index 0)
+  	;; The other half of this pill (if any) is no longer linked to anything.
+  	(unless (equal offset '(0 . 0))
+  	  (aset dr-macsio-connections-in-well
+  		(dr-macsio-well-index partner-x partner-y)
+  		0))))
+      ;; Non-nil if anything was cleared.
+      (and to-clear t)))
+
+  (defun dr-macsio-drop-new-piece ()
+    "Drop a new piece into the well."
+    (setq dr-macsio-piece-x 4)
+    (setq dr-macsio-piece-y 0)
+    (setq dr-macsio-piece-rot 0)
+    ;; The game is over if either starting cell is already occupied.
+    (if (dr-macsio-piece-blocked-p dr-macsio-piece-x
+  				 dr-macsio-piece-y
+  				 dr-macsio-piece-rot)
+        (dr-macsio-game-over)
+      (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
+      (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)))
+
+  (defun dr-macsio-game-over ()
+    "End the game: stop the timer, lock out the player, and say so."
+    (setq dr-macsio-game-state 'gameover)
+    (gamegrid-kill-timer)
+    (use-local-map dr-macsio-null-map)
+    (dr-macsio-draw-text "GAME OVER"
+  		       (+ dr-macsio-well-width 4)
+  		       5))
+
+  (defun dr-macsio-draw-text (text x y)
+    "Draw TEXT in the grid starting at cell X, Y."
+    (dotimes (i (length text))
+      (gamegrid-set-cell (+ x i) y (aref text i))))
+
+
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-draw-text
+
+* Main game entrypoint
+
+Our entrypoint for the game is here.
+
+#+BEGIN_SRC elisp
+    (defun dr-macsio ()
+      "Play Dr. Macsio.
+
+  Keybindings:
+  \\<dr-macsio-mode-map>"
+      (interactive)
+
+      (switch-to-buffer dr-macsio-game-buffer-name)
+      (gamegrid-kill-timer) ;; purge any previously-running game timers
+      (dr-macsio-mode)
+      (dr-macsio-start-game))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio
+
+* ADDITIONAL: helper functions
+
+It's a lot more convenient to reason about images as bitmaps than as XBM files,
+but unfortunately gamegrid really wants to talk XBM. So here's a converter.
+
+#+BEGIN_SRC elisp
+    (defun dr-macsio-write-xbm (file name width height bits)
+      "Write a flat bool-vector BITS (WIDTH x HEIGHT) to an XBM FILE named NAME."
+      (let* ((bytes-per-row (/ (+ width 7) 8))
+    	 (bytes nil))
+        (dotimes (y height)
+          (dotimes (bx bytes-per-row)
+    	(let ((byte 0))
+    	  (dotimes (bit 8)
+    	    (let ((x (+ (* bx 8) bit)))
+    	      (when (and (< x width)
+    			 (aref bits (+ (* y width) x)))
+    		(setq byte (logior byte (ash 1 bit))))))
+    	  (push (format "0x%02x" byte) bytes))))
+        (setq bytes (nreverse bytes))
+        (with-temp-file file
+          (insert (format "#define %s_width %d\n" name width)
+    	      (format "#define %s_height %d\n" name height)
+    	      (format "static unsigned char %s_bits[] = {\n" name))
+          (let ((col 0))
+    	(dolist (b bytes)
+    	  (when (= col 0) (insert "  "))
+    	  (insert b)
+    	  (setq col (1+ col))
+    	  (if (< col (length bytes))
+    	      (insert (if (= (mod col 8) 0) ",\n  " ", "))
+    	    (insert "\n"))))
+          (insert "};\n"))))
+
+    (defun dr-macsio-ascii-to-bits (rows)
+      "Convert a list of equal-length ASCII strings (`#' = on, `.' = off) to a bool-vector."
+      (let* ((h (length rows))
+    	 (w (length (car rows)))
+    	 (bits (make-bool-vector (* w h) nil)))
+        (dotimes (y h)
+          (let ((row (nth y rows)))
+    	(dotimes (x w)
+    	  (when (eq (aref row x) ?#)
+    	    (aset bits (+ (* y w) x) t)))))
+        bits))
+
+  (defconst dr-macsio-sprite--virus
+    '("................"
+      ".#............#."
+      ".##..........##."
+      ".###........###."
+      ".####......####."
+      ".##############."
+      ".##############."
+      ".###..####..###."
+      ".###.#####.####."
+      ".###..####..###."
+      ".###..####..###."
+      ".##############."
+      "..##........##.."
+      "...#....##..#..."
+      "....########...."
+      "................"))
+
+  (defconst dr-macsio-sprite--pill-up
+    '(".#............#."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".###########.##."
+      ".##########..##."
+      ".##########..##."
+      ".#########...##."
+      "..#######...##.."
+      "...####....##..."
+      "....########...."
+      "................"))
+
+  (defconst dr-macsio-sprite--pill-down
+    '(
+      "................"
+      "....########...."
+      "...####....##..."
+      "..#######...##.."
+      ".#########...##."
+      ".##########..##."
+      ".##########..##."
+      ".###########.##."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".#............#."
+      ))
+
+  (defconst dr-macsio-sprite--pill-right
+    '(
+      "................"
+      "....############"
+      "...############."
+      "..##....#######."
+      ".##....########."
+      ".#...##########."
+      ".#..###########."
+      ".#.############."
+      ".#.############."
+      ".##############."
+      ".##############."
+      ".##############."
+      "..#############."
+      "...############."
+      "....############"
+      "................"))
+
+  (defconst dr-macsio-sprite--pill-left
+    '(
+      "................"
+      "############...."
+      ".############..."
+      ".#######....##.."
+      ".########....##."
+      ".##########...#."
+      ".###########..#."
+      ".############.#."
+      ".############.#."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".#############.."
+      ".############..."
+      "############...."
+      "................"))
+
+  (defconst dr-macsio-sprite--starburst
+    '(
+      "................"
+      ".......#........"
+      ".###..###..###.."
+      "..###.###.###..."
+      "....#.#.#.#....."
+      "................"
+      "..###.....###..."
+      ".###.......###.."
+      "..###.....###..."
+      "................"
+      "....#.....#....."
+      "..###.#.#.###..."
+      ".###..###..###.."
+      "......###......."
+      ".......#........"
+      "................"))
+
+
+  (defun dr-macsio-sprite-write-xbm (filename sprite-text)
+    "Emit the sprite as an XBM file to the dr-macsio-sprites directory."
+    (dr-macsio-write-xbm (expand-file-name (concat filename ".xbm") dr-macsio-dir)
+  		       filename 16 16
+  		       (dr-macsio-ascii-to-bits sprite-text)))
+
+  (defun dr-macsio-sprite-write-xbms ()
+    "Update sprite XBMs from the ASCII art. You probably don't need to run this; it is for development."
+    (dr-macsio-sprite-write-xbm "virus" dr-macsio-sprite--virus)
+    (dr-macsio-sprite-write-xbm "pill_up" dr-macsio-sprite--pill-up)
+    (dr-macsio-sprite-write-xbm "pill_down" dr-macsio-sprite--pill-down)
+    (dr-macsio-sprite-write-xbm "pill_left" dr-macsio-sprite--pill-left)
+    (dr-macsio-sprite-write-xbm "pill_right" dr-macsio-sprite--pill-right)
+    (dr-macsio-sprite-write-xbm "starburst" dr-macsio-sprite--starburst))
+#+END_SRC
+
+#+RESULTS:
+: dr-macsio-sprite-write-xbms
