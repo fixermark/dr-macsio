@@ -1,12 +1,51 @@
-#+title: Dr. Macsio: an emacs knockoff of Dr. Mario
+#+TITLE: Dr. Macsio: an emacs game about dropping pills into a bottle to kill viruses
+#+PROPERTY: header-args :tangle dr-macsio.el
 
-We'll use Gamegrid to generate a Dr. Mario clone. Simple and straightforward. LOL.
+This file is the source code; it uses org-babel's
+[[https://orgmode.org/worg/org-contrib/babel/intro.html#literate-programming][literate programming]] features to entangle source and description.
 
-I found some nice explainers for gamegrid:
-https://vannilla.org/write/1533394929/article.html
-https://vannilla.org/write/1533740728/article.html
-https://vannilla.org/write/1533913392/article.html
-https://vannilla.org/write/1535488871/article.html
+* Installation
+
+
+* License and header
+
+#+BEGIN_SRC elisp
+    ;;; dr-macsio.el --- implementation of Dr. Mario for Emacs  -*- lexical-binding:t -*-
+
+  ;; Copyright (c) 2026, Mark T. Tomczak.
+
+  ;; Author: Mark T. Tomczak (iam@fixermark.com)
+  ;; Maintainre: Mark T. Tomczak (iam@fixermark.com)
+  ;; Version: 0.1.0
+  ;; Package-Requires: ((emacs "31.1"))
+  ;; Created: 2026-12-3
+  ;; Keywords: games
+
+  ;; This file is not part of GNU Emacs.
+
+  ;; This program is free software: you can redistribute it and/or modify
+  ;; it under the terms of the GNU General Public License as published by
+  ;; the Free Software Foundation, either version 3 of the License, or
+  ;; (at your option) any later version.
+
+  ;; This program is distributed in the hope that it will be useful,
+  ;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+  ;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ;; GNU General Public License for more details.
+
+  ;; You should have received a copy of the GNU General Public License
+  ;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+  ;;; Commentary:
+
+  ;; A simple hack-together of Dr. Mario, inspired by tetris.el
+  ;; See the source README.org for details.
+
+  ;; A brief description of what your module does and how to use it.
+
+  ;;; Code:
+
+#+END_SRC
 
 * Setup
 
@@ -1129,3 +1168,36 @@ but unfortunately gamegrid really wants to talk XBM. So here's a converter.
 
 #+RESULTS:
 : dr-macsio-sprite-write-xbms
+
+* Footer
+
+Emacs modules like to have specification of where the module ends.
+
+#+BEGIN_SRC elisp
+
+  (provide 'dr-macsio)
+  ;;; dr-macsio.el ends here
+#+END_SRC
+
+* Future work
+- [[https://github.com/emacs-mirror/emacs/blob/master/lisp/play/gamegrid.el][gamegrid]] could use documentation, but I'm not sure I'll have the steam for
+  it. If it happens, Alessio's commentary (below) would be a good starting point.
+
+* Sources
+
+- Overall approach and look-and-feel heavily inspired by [[https://github.com/emacs-mirror/emacs/blob/master/lisp/play/tetris.el][tetris.el]].
+
+- I found some nice explainers for gamegrid done by [[https://mibl.vannilla.org/@vanni][Alessio Vanni]]:
+
+  https://vannilla.org/write/1533394929/article.html
+  https://vannilla.org/write/1533740728/article.html
+  https://vannilla.org/write/1533913392/article.html
+  https://vannilla.org/write/1535488871/article.html
+
+* AI disclosure
+I (Mark) wrote version 1 of this over a holiday break on a train and then
+between quality time with family. Consultation with Gemini (on train) and heavy
+use of Claude via Opencode (claude-agent/sonnet) was used to develop this, and I
+have a blog post about the experience at
+
+** TODO link to blog post here
