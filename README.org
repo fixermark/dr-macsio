@@ -1388,6 +1388,8 @@ Emacs modules like to have specification of where the module ends.
 - [[https://github.com/emacs-mirror/emacs/blob/master/lisp/play/gamegrid.el][gamegrid]] could use documentation, but I'm not sure I'll have the steam for
   it. If it happens, Alessio's commentary (below) would be a good starting point.
 - Test in TTY mode; XWindows mode has been tested.
+- Other versions of this game speed up after several drops in a row; we should
+  add that by tightening the drop tick count as the number of pills dropped goes up.
 
 * Sources
 
