@@ -6,6 +6,7 @@ This file is the source code; it uses org-babel's
 
 * Installation
 
+Run ~M-x org-babel-tangle~ and then ~(load-file "dr-macsio.el")~.
 
 * License and header
 
@@ -48,6 +49,14 @@ This file is the source code; it uses org-babel's
 #+END_SRC
 
 * Setup
+
+Here, we define all the constants we'll need, as well as the group and
+customizable parameters. The constants include
+- filenames of the .xbm-format sprite files (and the directory they're stored
+  in)
+- how long a game tick is by default
+- Width and height of the game screen
+- configuration of the game itself (well width and height, number of viruses to spawn)
 
 #+BEGIN_SRC elisp
   (require 'gamegrid)
@@ -96,33 +105,45 @@ This file is the source code; it uses org-babel's
   (defconst dr-macsio-settle-delay 10
     "Number of ticks between passes of the settle run.")
 
+  (defgroup dr-macsio nil
+    "An Emacs knockoff of Dr. Mario."
+    :group 'games
+    :prefix "dr-macsio-")
+
   (defcustom dr-macsio-buffer-width 30
     "Width of used portion of buffer."
-    :type 'natnum)
+    :type 'natnum
+    :group 'dr-macsio)
 
   (defcustom dr-macsio-buffer-height 22
     "Height of used portion of buffer."
-    :type 'natnum)
+    :type 'natnum
+    :group 'dr-macsio)
 
   (defcustom dr-macsio-well-width 8
     "Width of playing area."
-    :type 'natnum)
+    :type 'natnum
+    :group 'dr-macsio)
 
   (defcustom dr-macsio-well-height 16
     "Height of playing area."
-    :type 'natnum)
+    :type 'natnum
+    :group 'dr-macsio)
 
   (defcustom dr-macsio-virus-count 4
-    "Number of viruses to put in the well at the start of a game.
-Viruses currently only go in the bottom row, so at most
-`dr-macsio-well-width' are created."
-    :type 'natnum)
+    "Maximum number of viruses to put in the well at the start of a game.
+Fewer are created if the random placement reaches the top of the virus area
+first."
+    :type 'natnum
+    :group 'dr-macsio)
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-virus-count
-
 ** Keybindings and mode
+
+Here we set up keybindings and the mode that will load them.
+
+Dr. Macsio has two keymaps: one is used while playing the game and one is used
+for other states (animations that interrupt play, paused, game-over).
 
 #+BEGIN_SRC elisp
   (defvar-keymap dr-macsio-mode-map
@@ -145,6 +166,7 @@ Viruses currently only go in the bottom row, so at most
     :doc "Keymap for Dr. Macsio (between games)."
     :name 'dr-macsio-null-map
     "n" #'dr-macsio-start-game
+    "p" #'dr-macsio-pause-game
     "q" #'quit-window)
 
   (define-derived-mode dr-macsio-mode special-mode "Dr. Macsio"
@@ -154,15 +176,18 @@ Viruses currently only go in the bottom row, so at most
     (gamegrid-init (dr-macsio-display-options)))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-mode
-
 * Gamegrid library configuration
 
 Set up for the gamegrid rendering logic.
 
 ** Sprite constants
 Sprites have IDs that map to "display options" to explain how they are rendered.
+
+We create one sprite per color; we also define constants here to denote where
+runs of sprites begin and end (like the pills being IDs 1 through 3). The
+gamegrid library follows a pattern similar to NES rendering logic: you can
+assign individual values to grid cells, and as a consequence gamegrid will
+follow the rules for rendering the sprite with that index.
 
 #+BEGIN_SRC elisp
 (defconst dr-macsio-sprite-ids--pill-min 1)
@@ -218,10 +243,18 @@ Sprites have IDs that map to "display options" to explain how they are rendered.
 (defconst dr-macsio-sprite-ids--starburst-blue 23)
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-sprite-ids--starburst-blue
-
 ** Display options
+Here we set up some constants to display in both TTY and XWindows rendering modes.
+
+The format for sprite configuration (called "options" in gamegrid lingo) is a
+little esoteric, and best documented in [[https://vannilla.org/write/1535488871/article.html][Alesso Vanni's blog post on the
+subject]]. The logic in here includes setting up static options configs for blank
+cells and walls (using ~(glyph colorize)~, which is a convenient function in
+gamegrid to draw a square tinted with the colors specified by the option). More
+complex things like the pill shapes and the viruses are loaded from XBM files
+and tinted with a hexcode. Finally, each of the sprite IDs is mapped to the
+option that configures it so gamegrid knows what to draw.
+
 #+BEGIN_SRC elisp
   (defconst dr-macsio-tty-colors '("red" "yellow" "blue")
     "Virus colors for TTY display mode.")
@@ -287,8 +320,8 @@ XBM-FILE is the sprite to use, defaulting to `dr-macsio-pill-xbm'."
 
 
   (defun dr-macsio-sprite-options-for-text (_char)
-    "Display options for drawing the capital letter _CHAR in white.
-Letters use their character code as their sprite ID. The glyph slot is nil,
+    "Display options for drawing the capital letter, digit or colon _CHAR in white.
+Text uses character codes as sprite IDs. The glyph slot is nil,
 so the character itself is what gets displayed."
     `(nil
       ((color-x color-x)
@@ -325,18 +358,39 @@ so the character itself is what gets displayed."
   		  ((<= dr-macsio-sprite-ids--starburst-min c dr-macsio-sprite-ids--starburst-max)
   		   (dr-macsio-sprite-options-for-pill
   		    (- c dr-macsio-sprite-ids--starburst-min) dr-macsio-starburst-xbm))
-  		  ((<= ?A c ?Z)
+  		  ((or (<= ?A c ?Z) (<= ?0 c ?9) (= c ?:))
   		   (dr-macsio-sprite-options-for-text c))
   		  (t '(nil nil nil)))))
       vec))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-display-options
-
 
 * Game logic
 ** Game state
+
+Here, we set up all our tracking of various game state.
+
+There is one piece active at a time (the pill), so we just track its x and y in
+the well. Coordinates are from top-left 0,0 rightwards and downwards.
+
+Drop frames lets us "suspend" the piece in the air before letting it fall.
+
+The game can be in one of several states, which controls what the player can
+do and what happens during game update
+- playing: player is moving a piece around the well
+- clearing: pills (and viruses) have 'popped'. To give time to show this, we
+  suspend play for a little while.
+- settling: after a clear happens, pills that are no longer supported fall
+  down the well and can trigger combos. We handle that with this state, which
+  will go either back to playing or to clearing if a combo happens.
+- gameover happens if the well fills or the viruses are cleared completely.
+- paused happens at any time via the 'p' key.
+
+Two arrays, things-in-well and connections-in-well, track the items that have
+'stuck' in the well. Things are viruses, pills, and (temporarily) starbursts for
+popped pills and viruses. The connections-in-well track how pills that haven't
+been cracked in half are connected for both rendering and dropping purposes.
+
 #+BEGIN_SRC elisp
   (defvar-local dr-macsio-piece-x 0)
   (defvar-local dr-macsio-piece-y 0)
@@ -346,10 +400,14 @@ so the character itself is what gets displayed."
   (defvar-local dr-macsio-remaining-drop-frames 0)
   (defvar-local dr-macsio-inputs nil)
   (defvar-local dr-macsio-game-state 'playing
-    "Current state of the game: `playing', `clearing', `settling' or `gameover'.
+    "Current state of the game: `playing', `clearing', `settling', `paused'
+or `gameover'.
 While `clearing', cleared cells show a starburst. While `settling', loose
 pills fall. The player has no control in either.
-In `gameover' the timer is stopped until a new game starts.")
+In `paused' and `gameover' the timer is stopped; `paused' resumes the state
+in `dr-macsio-state-before-pause', and `gameover' lasts until a new game starts.")
+  (defvar-local dr-macsio-state-before-pause nil
+    "The value of `dr-macsio-game-state' when the game was paused.")
   (defvar-local dr-macsio-viruses-in-well 0
     "Number of viruses still in the well.")
   (defvar-local dr-macsio-clear-timer 0
@@ -381,10 +439,15 @@ A cell holds nil when empty, or the sprite ID of the thing sitting there.")
     (make-vector (* dr-macsio-well-width dr-macsio-well-height) 0))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-make-empty-connections
-
 ** Setup
+
+Here is all our setup logic: initializing the game state and the visuals of the
+buffer (using ~gamegrid-set-cell~ to assign sprite values) and plotting some
+viruses in the well.
+
+Viruses are populated into the well by giving a 40% chance to put a virus in
+each well spot (from bottom left, then traveling right and then up). We stop if
+we ever get to row 4 from top.
 
 #+BEGIN_SRC elisp
   (defun dr-macsio-start-game ()
@@ -398,9 +461,13 @@ A cell holds nil when empty, or the sprite ID of the thing sitting there.")
   	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
   	(dr-macsio-put-viruses-in-well)
   	(setq dr-macsio-inputs nil)
+  	(setq dr-macsio-score 0)
+  	(setq dr-macsio-clear-chain 0)
+  	(dr-macsio-draw-score)
   	(setq dr-macsio-game-state 'playing)
   	(setq dr-macsio-settle-timer 0)
   	(use-local-map dr-macsio-mode-map)
+  	(dr-macsio-compute-next-piece)
   	(dr-macsio-drop-new-piece)
   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
 
@@ -418,33 +485,59 @@ A cell holds nil when empty, or the sprite ID of the thing sitting there.")
     (dotimes (x (+ 2 dr-macsio-well-width))
       (gamegrid-set-cell x dr-macsio-well-height dr-macsio-sprite-ids--wall)))
 
-  (defun dr-macsio-put-viruses-in-well ()
-    "Put `dr-macsio-virus-count' viruses in random cells of the bottom row.
-Each virus gets a random color, avoiding colors that would complete a run
-of 4 and clear immediately."
-    (let ((y (1- dr-macsio-well-height))
-  	(columns (number-sequence 1 dr-macsio-well-width)))
-      (setq dr-macsio-viruses-in-well (min dr-macsio-virus-count dr-macsio-well-width))
-      (dotimes (_ dr-macsio-viruses-in-well)
-        (let* ((x (nth (random (length columns)) columns))
-  	     (start (random 3))
-  	     (index (dr-macsio-well-index x y)))
-  	(setq columns (delq x columns))
-  	(catch 'placed
-  	  (dotimes (i 3)
-  	    (aset dr-macsio-things-in-well index
-  		  (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
-  	    ;; Viruses never connect to anything.
-  	    (aset dr-macsio-connections-in-well index 0)
-  	    (when (< (length (dr-macsio-run-through x y 1 0)) 4)
-  	      (throw 'placed t))))))))
-#+END_SRC
+  (defconst dr-macsio-virus-chance 40
+    "Percent chance that a virus is created in each cell visited.")
 
-#+RESULTS:
-: dr-macsio-put-viruses-in-well
+  (defconst dr-macsio-virus-top-row 5
+    "Viruses are never created above this row (y smaller than this).")
+
+  (defun dr-macsio-put-viruses-in-well ()
+    "Put up to `dr-macsio-virus-count' viruses in the well.
+Starting at the bottom left, visit cells going right and then up. Each
+cell gets a virus with probability `dr-macsio-virus-chance' percent. Stop
+at the count or when we would go above `dr-macsio-virus-top-row'. Record how
+many viruses were actually created in `dr-macsio-viruses-in-well'."
+    (let ((placed 0)
+  	(y (1- dr-macsio-well-height)))
+      (while (and (< placed dr-macsio-virus-count)
+  		(>= y dr-macsio-virus-top-row))
+        (let ((x 1))
+  	(while (and (<= x dr-macsio-well-width)
+  		    (< placed dr-macsio-virus-count))
+  	  (when (and (< (random 100) dr-macsio-virus-chance)
+  		     (dr-macsio-place-virus x y))
+  	    (incf placed))
+  	  (incf x)))
+        (decf y))
+      (setq dr-macsio-viruses-in-well placed)
+      (dr-macsio-draw-virus-count)))
+
+  (defun dr-macsio-place-virus (x y)
+    "Put a virus of random color at buffer cell X, Y. Return non-nil if placed.
+Colors that would complete a run of 4 (and so clear immediately) are skipped."
+    (let ((start (random 3))
+  	(index (dr-macsio-well-index x y))
+  	(placed nil))
+      (dotimes (i 3)
+        (unless placed
+  	(aset dr-macsio-things-in-well index
+  	      (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
+  	(if (and (< (length (dr-macsio-run-through x y 1 0)) 4)
+  		 (< (length (dr-macsio-run-through x y 0 1)) 4))
+  	    (setq placed t)
+  	  (aset dr-macsio-things-in-well index nil))))
+      ;; Viruses never connect to anything.
+      (aset dr-macsio-connections-in-well index 0)
+      placed))
+#+END_SRC
 
 
 ** Input handlers
+
+These are thin because we just queue inputs between ticks. This gives us
+slightly more uniform behavior; we don't run the risk of having something
+expensive happen between ticks to throw off timing.
+
 #+BEGIN_SRC emacs-lisp
   (defun dr-macsio-rotate-prev ()
     "Rotate pill counterclockwise."
@@ -478,10 +571,10 @@ of 4 and clear immediately."
 
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-move-bottom
-
 ** Main loop
+
+The main loop is pretty short: update the visuals with plot-well and run one of
+the updating loops (clear, settle, or update the falling and controlled piece).
 
 #+BEGIN_SRC elisp
   (defun dr-macsio-update (buffer)
@@ -498,44 +591,70 @@ of 4 and clear immediately."
         (dr-macsio-update-piece)))))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-update
-
 ** Rendering functions
+Here we update the well visuals by consulting the two arrays (what's in the well
+and how it's connected). There's some fun logic in ~dr-macsio-well-cell-sprite~ to
+determine if we're looking at a blank space, a pill (which requires processing
+to figure out if it's linked and needs to be rendered in one of the rotated
+styles), or a virus.
+
 #+BEGIN_SRC elisp
   (defun dr-macsio-pill-sprite-for-color (color)
     "Get sprite for color"
     (nth color `(,dr-macsio-sprite-ids--pill-red
-  	       ,dr-macsio-sprite-ids--pill-yellow
-  	       ,dr-macsio-sprite-ids--pill-blue)))
+    	       ,dr-macsio-sprite-ids--pill-yellow
+    	       ,dr-macsio-sprite-ids--pill-blue)))
 
   (defun dr-macsio-plot-well ()
     "Plot the contents of the well."
     (dotimes (x dr-macsio-well-width)
       (dotimes (y dr-macsio-well-height)
         (let ((index (dr-macsio-well-index (1+ x) y)))
-  	(gamegrid-set-cell (1+ x) y
-  			   (dr-macsio-well-cell-sprite
-  			    (aref dr-macsio-things-in-well index)
-  			    (aref dr-macsio-connections-in-well index)))))))
+    	(gamegrid-set-cell (1+ x) y
+    			   (dr-macsio-well-cell-sprite
+    			    (aref dr-macsio-things-in-well index)
+    			    (aref dr-macsio-connections-in-well index)))))))
+
+  (defun dr-macsio-draw-text (text x y)
+    "Draw TEXT in the grid starting at cell X, Y."
+    (dotimes (i (length text))
+      (gamegrid-set-cell (+ x i) y (aref text i))))
+
+  (defun dr-macsio-draw-virus-count ()
+    "Draw the number of viruses left in the well, below the score."
+    ;; Padded so a shorter number overwrites a longer one.
+    (dr-macsio-draw-text (format "VIRUSES: %-3d" dr-macsio-viruses-in-well)
+  		       (+ dr-macsio-well-width 4)
+  		       6))
+
+  (defun dr-macsio-plot-next ()
+    "Plot the next piece beside the well, head pointing right and tail left."
+    (let ((x (+ dr-macsio-well-width 4))
+  	(y 2))
+      (dr-macsio-draw-text "NEXT: " x y)
+      ;; The head's partner is to its right, and the tail's is to its left.
+      (gamegrid-set-cell (+ x 6) y
+  		       (dr-macsio-directional-pill-sprite
+  			(car dr-macsio-next-piece-color) 'right))
+      (gamegrid-set-cell (+ x 7) y
+  		       (dr-macsio-directional-pill-sprite
+  			(cdr dr-macsio-next-piece-color) 'left))))
+
 
   (defun dr-macsio-well-cell-sprite (thing link)
     "Sprite for a well cell holding THING (a sprite ID or nil) with LINK code.
-Pills use the variant that points toward their linked half; anything else
-is drawn as stored."
+  Pills use the variant that points toward their linked half; anything else
+  is drawn as stored."
     (cond
      ((null thing) dr-macsio-sprite-ids--blank)
      ((and (<= dr-macsio-sprite-ids--pill-min thing dr-macsio-sprite-ids--pill-max)
-  	 (/= link 0))
+    	 (/= link 0))
       (dr-macsio-directional-pill-sprite
        (dr-macsio-sprite-color thing)
        (nth (1- link) dr-macsio-connection-directions)))
      (t thing)))
 
 #+END_SRC
-
-#+RESULTS:
-: dr-macsio-well-cell-sprite
 
 *** Current pill plotting.
 
@@ -580,16 +699,7 @@ DIRECTION is one of `up', `left', `down' or `right'."
   			(nth rot dr-macsio-tail-directions)))))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-plot-piece
-
 ** Pill motion
-
-It very much matters how pills connect to each other because horizontal supports
-can be cut by a clear and trigger a combo pill-fall.
-- We'll want sprites for that
-- in addition to a field of state tracking pill (and virus) color, we want a
-  second one tracking pill orientation.
 
 *On clearing*
 When a pill sticks, only the rows and columns through its two cells can have
@@ -635,10 +745,20 @@ Rotation is attempted in this order:
 
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-rotate-pill
-
 ** Game updates
+
+This relatively thick block handles how we update the world.
+
+- Piece motion (~dr-macsio-update-piece~): we process inputs and then check if the
+  piece "stuck." Input processing also tosses any surplus inputs when a piece
+  sticks so they don't apply to the next piece.
+- clearing (~dr-macsio-update-clearing~): Much simpler, just runs a timer to zero
+  and goes onto the next state after purging the starbursts from the well.
+- settling (~dr-macsio-settle-well~): After a delya timer, iterates through the
+  well looking for pieces that aren't supported and moves them down. When we've
+  stopped moving, we return to play state.
+
+
 #+BEGIN_SRC elisp
   (defun dr-macsio-update-piece ()
     "Update the current piece."
@@ -726,7 +846,7 @@ count as outside the well."
      (t (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
 
   (defun dr-macsio-stick-piece ()
-    "Record the current piece in the well and drop a new one."
+    "Record the current piece in the well and drop a new one (or handle clearing)."
     (let* ((tail-pos (dr-macsio-get-pill-tail-pos
   		    dr-macsio-piece-x dr-macsio-piece-y dr-macsio-piece-rot))
   	 (rot dr-macsio-piece-rot)
@@ -750,6 +870,9 @@ count as outside the well."
   	  (aset dr-macsio-connections-in-well
   		(dr-macsio-well-index x y)
   		link))))
+      ;; A new landing starts a new chain of clears.
+      (setq dr-macsio-clear-chain 0)
+      (dr-macsio-add-score 1)
       (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
   					 cells))
   	;; Something cleared: show the starbursts, then let loose pills
@@ -902,7 +1025,9 @@ Return nil if X, Y is empty."
 POSITIONS is a list of (X . Y) buffer cells that just changed. Cleared cells
 become starbursts until `dr-macsio-finish-clearing' empties them. Return
 non-nil if anything was cleared."
-    (let ((to-clear nil))
+    (let ((to-clear nil)
+  	(cells-cleared 0)
+  	(viruses-cleared 0))
       (dolist (pos positions)
         (dolist (dir '((1 . 0) (0 . 1)))
   	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
@@ -922,9 +1047,11 @@ non-nil if anything was cleared."
   	(let* ((thing (aref dr-macsio-things-in-well index))
   	       (color (dr-macsio-sprite-color thing)))
   	  (when color
+  	    (incf cells-cleared)
   	    (when (<= dr-macsio-sprite-ids--virus-min thing
   		      dr-macsio-sprite-ids--virus-max)
-  	      (decf dr-macsio-viruses-in-well))
+  	      (decf dr-macsio-viruses-in-well)
+  	      (incf viruses-cleared))
   	    (aset dr-macsio-things-in-well index
   		  (+ dr-macsio-sprite-ids--starburst-min color))))
   	(aset dr-macsio-connections-in-well index 0)
@@ -933,6 +1060,15 @@ non-nil if anything was cleared."
   	  (aset dr-macsio-connections-in-well
   		(dr-macsio-well-index partner-x partner-y)
   		0))))
+      ;; Everything cleared in one call counts as one clear, however many
+      ;; runs it took.
+      (when (> viruses-cleared 0)
+        (dr-macsio-draw-virus-count))
+      (when to-clear
+        (incf dr-macsio-clear-chain)
+        (dr-macsio-add-score (+ (* 10 dr-macsio-clear-chain)
+  			      cells-cleared
+  			      (* 50 viruses-cleared))))
       ;; Non-nil if anything was cleared.
       (and to-clear t)))
 
@@ -946,7 +1082,8 @@ non-nil if anything was cleared."
   				 dr-macsio-piece-y
   				 dr-macsio-piece-rot)
         (dr-macsio-game-over)
-      (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
+      (setq dr-macsio-piece-color dr-macsio-next-piece-color)
+      (dr-macsio-compute-next-piece)
       (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)))
 
   (defun dr-macsio-game-over ()
@@ -956,18 +1093,83 @@ non-nil if anything was cleared."
     (use-local-map dr-macsio-null-map)
     (dr-macsio-draw-text "GAME OVER"
   		       (+ dr-macsio-well-width 4)
-  		       5))
+  		       7))
 
-  (defun dr-macsio-draw-text (text x y)
-    "Draw TEXT in the grid starting at cell X, Y."
-    (dotimes (i (length text))
-      (gamegrid-set-cell (+ x i) y (aref text i))))
+  (defun dr-macsio-end-game ()
+    "End the current game immediately."
+    (interactive)
+    (dr-macsio-game-over))
+
+  (defun dr-macsio-pause-game ()
+    "Pause the game, or resume it if it is paused. Does nothing after game over."
+    (interactive)
+    (cond
+     ((eq dr-macsio-game-state 'gameover))
+     ((eq dr-macsio-game-state 'paused)
+      (setq dr-macsio-game-state dr-macsio-state-before-pause)
+      ;; Only `playing' gives the player control.
+      (use-local-map (if (eq dr-macsio-game-state 'playing)
+  		       dr-macsio-mode-map
+  		     dr-macsio-null-map))
+      (gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+     (t
+      (setq dr-macsio-state-before-pause dr-macsio-game-state)
+      (setq dr-macsio-game-state 'paused)
+      (gamegrid-kill-timer)
+      (use-local-map dr-macsio-null-map))))
 
 
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-draw-text
+* Scoring
+
+Points are awarded as follows:
+- A pill sticking is worth 1 point.
+- A clear is worth 10 points times its place in the current chain, plus the
+  number of cells it cleared. The first clear after a pill lands is worth
+  10 + cells, the next (during settling) 20 + cells, then 30 + cells, and so on.
+  Everything that clears on one tick counts as a single clear, even if the
+  cells are not contiguous.
+- Each virus cleared is worth an extra 50 points.
+
+The score is drawn on row 4, starting four columns right of the well.
+
+#+BEGIN_SRC elisp
+  (defvar-local dr-macsio-score 0
+    "The player's score.")
+
+  (defvar-local dr-macsio-clear-chain 0
+    "Number of clears since the last pill landed, including the current one.")
+
+  (defun dr-macsio-add-score (points)
+    "Add POINTS to the score and redraw it."
+    (incf dr-macsio-score points)
+    (dr-macsio-draw-score))
+
+  (defun dr-macsio-draw-score ()
+    "Draw the score beside the well."
+    (dr-macsio-draw-text (format "SCORE: %d" dr-macsio-score)
+  		       (+ dr-macsio-well-width 4)
+  		       4))
+#+END_SRC
+
+
+* Next pieces
+
+The color choice for the next piece is computed ahead of time and shown beside
+the well. When a piece is put in the well it takes the colors of the next piece,
+and a new next piece is computed (and drawn, by ~dr-macsio-plot-next~ in the
+rendering section).
+
+#+BEGIN_SRC elisp
+  (defvar-local dr-macsio-next-piece-color '(0 . 0)
+    "Colors of the next piece to drop, as (HEAD . TAIL).")
+
+  (defun dr-macsio-compute-next-piece ()
+    "Choose colors for the next piece and display them."
+    (setq dr-macsio-next-piece-color `(,(random 3) . ,(random 3)))
+    (dr-macsio-plot-next))
+#+END_SRC
 
 * Main game entrypoint
 
@@ -987,13 +1189,19 @@ Our entrypoint for the game is here.
       (dr-macsio-start-game))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio
-
 * ADDITIONAL: helper functions
 
 It's a lot more convenient to reason about images as bitmaps than as XBM files,
-but unfortunately gamegrid really wants to talk XBM. So here's a converter.
+but unfortunately gamegrid really wants to talk XBM. So there's a converter
+here.
+
+To modify existing sprites,
+
+- Modify the black-and-white pixel art (dots for blank, # for filled)
+- Run ~dr-macsio-sprite-write-xbms~ to generate the sprites.
+
+To add new ones, add a new constant and a new row to the generator
+function. You'll also have to wire it up with a new sprite ID and new options.
 
 #+BEGIN_SRC elisp
     (defun dr-macsio-write-xbm (file name width height bits)
@@ -1166,9 +1374,6 @@ but unfortunately gamegrid really wants to talk XBM. So here's a converter.
     (dr-macsio-sprite-write-xbm "starburst" dr-macsio-sprite--starburst))
 #+END_SRC
 
-#+RESULTS:
-: dr-macsio-sprite-write-xbms
-
 * Footer
 
 Emacs modules like to have specification of where the module ends.
@@ -1182,6 +1387,7 @@ Emacs modules like to have specification of where the module ends.
 * Future work
 - [[https://github.com/emacs-mirror/emacs/blob/master/lisp/play/gamegrid.el][gamegrid]] could use documentation, but I'm not sure I'll have the steam for
   it. If it happens, Alessio's commentary (below) would be a good starting point.
+- Test in TTY mode; XWindows mode has been tested.
 
 * Sources
 

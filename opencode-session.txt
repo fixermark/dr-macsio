@@ -1,0 +1,3525 @@
+-= ABOUT THIS FILE =-
+
+For those who are interested, I recorded the OpenCode session with claude-sonnet
+I used to generate most of this project. This can serve as an example of how one
+can go about using AI agent programming for a project like this.
+
+This is the session that ends at commit "First commit at end of first OpenCode session."
+
+-= Session follows =-
+
+Hi Opencode! I'm writing a small game for emacs in dr-macsio.org. This is a game where we drop pills into a well, matching 4 of the same color horizontally or vertically clears those dots.
+
+The next feature I'd like to add is a record of all the pills that have already landed in the well. To that end, let's use defvar-local to add a `dr-macsio-things-in-well` variable. This variable tracks things currently sitting in each sell of the well (so it should be well-width x well-height in size).
+
+→ Read dr-macsio.org ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -203,8 +203,17 @@
+   (defvar-local dr-macsio-piece-color '(0 . 1))
+   (defvar-local dr-macsio-frames-per-drop 20)
+   (defvar-local dr-macsio-remaining-drop-frames 0)
+   (defvar-local dr-macsio-inputs nil)
++  (defvar-local dr-macsio-things-in-well nil
++    "Contents of each cell of the well, as a flat vector of
++`dr-macsio-well-width' x `dr-macsio-well-height' entries, indexed by
++(+ (* y dr-macsio-well-width) x) with x, y relative to the well interior.
++A cell holds nil when empty, or the sprite ID of the thing sitting there.")
++
++  (defun dr-macsio-make-empty-well ()
++    "Return a fresh, empty well-contents vector."
++    (make-vector (* dr-macsio-well-width dr-macsio-well-height) nil))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-inputs
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -230,9 +230,10 @@
+   	(dr-macsio-init-buffer)
+   	(setq dr-macsio-piece-x 4)
+   	(setq dr-macsio-piece-y 0)
+   	(setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+-  	;; TODO clear game state
++  	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
++  	;; TODO clear remaining game state
+   	(use-local-map dr-macsio-mode-map)
+   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+   (defun dr-macsio-init-buffer ()
+
+
+I added `dr-macsio-things-in-well` to the "Game state" block in `dr-macsio.org`. I haven't loaded or run it.
+
+- **Variable:** it's a `defvar-local` holding a flat vector of `dr-macsio-well-width` × `dr-macsio-well-height` entries. The index for well-interior cell (x, y) is `(+ (* y dr-macsio-well-width) x)`. A cell is `nil` when empty, otherwise the sprite ID of what's sitting there.
+- **Helper:** `dr-macsio-make-empty-well` builds a fresh vector of the right size. The variable's default is `nil` because the well dimensions are `defcustom`s, so I size it at game start rather than load time. `dr-macsio-start-game` now calls the helper, at the spot where the old "clear game state" TODO was.
+
+I haven't touched `dr-macsio-check-piece-stick`. Its "TODO: handle updating map of all pieces" is where landed pills should be written into the vector, and I can do that next. Note that the well interior starts at buffer column 1, so x in the vector is the buffer x minus 1.
+
+Good. For coordinates, we'll have the first row (y=0) be the top of the well.
+
+Let's go ahead and implement on that todo. We can consolidate the logic for landing a piece in a new function, dr-macsio-stick-piece. It should update the new variable with the sprites for head and tail of the pill.
+
+In addition, check-piece-stick should consider a piece to have stuck if either head or tail reaches bottom of well or head or tail tries to descend to a point where it overlaps a piece already stuck 9as recorded in dr-macsio-things-in-well).
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -379,16 +379,47 @@
+     (setq dr-macsio-inputs nil))
+
+   (defun dr-macsio-check-piece-stick (new-x new-y)
+     "Check if piece has stuck."
+-    (if (>= new-y dr-macsio-well-height)
+-        (progn
+-  	;; TODO: handle updating map of all pieces
+-  	(dr-macsio-drop-new-piece))
+-      ;; else
+-      (setq dr-macsio-piece-x new-x)
+-      (setq dr-macsio-piece-y new-y)))
++    (let* ((tail-pos (dr-macsio-get-pill-tail-pos new-x new-y dr-macsio-piece-rot)))
++      (if (or (dr-macsio-cell-blocked-p new-x new-y)
++  	    (dr-macsio-cell-blocked-p (car tail-pos) (cdr tail-pos)))
++  	;; Can't move there: the piece lands where it currently is.
++  	(dr-macsio-stick-piece)
++        (setq dr-macsio-piece-x new-x)
++        (setq dr-macsio-piece-y new-y))))
+
++  (defun dr-macsio-well-index (x y)
++    "Index into `dr-macsio-things-in-well' for buffer cell X, Y."
++    (+ (* y dr-macsio-well-width) (1- x)))
++
++  (defun dr-macsio-cell-blocked-p (x y)
++    "Non-nil if buffer cell X, Y is outside the well or holds a stuck piece.
++Cells above the top of the well (negative Y) count as open."
++    (cond
++     ((>= y dr-macsio-well-height) t)
++     ((or (< x 1) (> x dr-macsio-well-width)) t)
++     ((< y 0) nil)
++     (t (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
++
++  (defun dr-macsio-stick-piece ()
++    "Record the current piece in the well and drop a new one."
++    (let* ((tail-pos (dr-macsio-get-pill-tail-pos
++  		    dr-macsio-piece-x dr-macsio-piece-y dr-macsio-piece-rot))
++  	 (cells `((,dr-macsio-piece-x ,dr-macsio-piece-y
++  		   ,(car dr-macsio-piece-color))
++  		  (,(car tail-pos) ,(cdr tail-pos)
++  		   ,(cdr dr-macsio-piece-color)))))
++      (dolist (cell cells)
++        (let ((x (nth 0 cell))
++  	    (y (nth 1 cell))
++  	    (color (nth 2 cell)))
++  	(when (and (>= y 0) (< y dr-macsio-well-height))
++  	  (aset dr-macsio-things-in-well
++  		(dr-macsio-well-index x y)
++  		(dr-macsio-pill-sprite-for-color color)))))
++      (dr-macsio-drop-new-piece)))
++
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     ;; TODO: check for game over
+     (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -297,9 +297,12 @@
+   (defun dr-macsio-plot-well ()
+     "Plot the contents of the well."
+     (dotimes (x dr-macsio-well-width)
+       (dotimes (y dr-macsio-well-height)
+-        (gamegrid-set-cell (1+ x) y dr-macsio-sprite-ids--blank))))
++        (gamegrid-set-cell (1+ x) y
++  			 (or (aref dr-macsio-things-in-well
++  				   (dr-macsio-well-index (1+ x) y))
++  			     dr-macsio-sprite-ids--blank)))))
+
+   (defun dr-macsio-plot-piece ()
+     "Plot the current piece."
+     (let* ((color-head (car dr-macsio-piece-color))
+
+
+I implemented this in `dr-macsio.org`, but I haven't loaded or run it. The y=0 top-of-well convention is used throughout.
+
+- **`dr-macsio-stick-piece`:** it writes the head and tail sprites into `dr-macsio-things-in-well` at the piece's current position, then calls `dr-macsio-drop-new-piece`. A cell above the top of the well (y < 0) is skipped.
+- **`dr-macsio-check-piece-stick`:** it now computes the tail position for the attempted move. If the head or tail would be blocked, it calls `dr-macsio-stick-piece`, so the piece lands where it already is. Otherwise it moves normally.
+- **`dr-macsio-cell-blocked-p`:** a cell is blocked if it's at or below the well floor, outside the left or right walls, or already holds something. Cells above the top (y < 0) count as open, so a tail at y = -1 isn't treated as a collision.
+- **`dr-macsio-well-index`:** this maps buffer x, y to the vector index and handles the x−1 offset.
+- **Not requested:** I changed `dr-macsio-plot-well` to draw the stuck cells instead of blanking the whole well. Without that, landed pills would vanish on the next frame.
+
+Rotation still isn't validated (the existing TODO). If a rotation puts the tail into a filled cell or a wall, the next check will stick the piece where it overlaps. Stopping that means rejecting the rotation in `dr-macsio-rotate-pill`.
+
+Let's add a proper binding for fully dropping into the well next. This will implement dr-macsio-move-bottom, which will add an input to the input queue of `'(bottom)`. The input handler for bottom will drop a piece to to the bottom.
+
+Dropping to the bottom involves moving the piece down until it would collide and then sticking it immediately.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -357,31 +357,54 @@
+     "Update the current piece."
+     ;; handle key inputs
+     (let ((new-x dr-macsio-piece-x)
+   	(new-y dr-macsio-piece-y))
+-      (dr-macsio-process-inputs new-x new-y)
+-      (decf dr-macsio-remaining-drop-frames)
+-      (unless (> dr-macsio-remaining-drop-frames 0)
+-        (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+-        (incf new-y))
+-      (dr-macsio-check-piece-stick new-x new-y)))
++      ;; If an input landed the piece, a new piece is already in play and
++      ;; the rest of this frame's update must be skipped.
++      (unless (dr-macsio-process-inputs new-x new-y)
++        (decf dr-macsio-remaining-drop-frames)
++        (unless (> dr-macsio-remaining-drop-frames 0)
++          (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
++          (incf new-y))
++        (dr-macsio-check-piece-stick new-x new-y))))
+
+   (defun dr-macsio-process-inputs (new-x new-y)
+-    "Procss all inputs in input buffer."
+-    (dolist (cmd dr-macsio-inputs)
+-      (let ((op (car cmd))
+-  	  (args (cdr cmd)))
+-        (cond
+-         ((eq op 'rot)
+-  	(message "Rotate!")
+-  	(setq dr-macsio-piece-rot (dr-macsio-rotate-pill
+-  				   new-x
+-  				   new-y
+-  				   dr-macsio-piece-rot
+-  				   args)))
+-         (t (message "Unhandled %s" op)))))
+-    (setq dr-macsio-inputs nil))
++    "Process all inputs in input buffer.
++Return non-nil if an input caused the current piece to land."
++    (let ((landed nil))
++      (while (and dr-macsio-inputs (not landed))
++        (let* ((cmd (pop dr-macsio-inputs))
++  	     (op (car cmd))
++  	     (args (cdr cmd)))
++  	(cond
++  	 ((eq op 'rot)
++  	  (setq dr-macsio-piece-rot (dr-macsio-rotate-pill
++  				     new-x
++  				     new-y
++  				     dr-macsio-piece-rot
++  				     args)))
++  	 ((eq op 'bottom)
++  	  (dr-macsio-drop-piece-to-bottom)
++  	  (setq landed t))
++  	 (t (message "Unhandled %s" op)))))
++      ;; Discard any inputs that were aimed at a piece that has now landed.
++      (setq dr-macsio-inputs nil)
++      landed))
+
++  (defun dr-macsio-piece-blocked-p (x y rot)
++    "Non-nil if a pill with head at X, Y and rotation ROT would collide."
++    (let ((tail-pos (dr-macsio-get-pill-tail-pos x y rot)))
++      (or (dr-macsio-cell-blocked-p x y)
++  	(dr-macsio-cell-blocked-p (car tail-pos) (cdr tail-pos)))))
++
++  (defun dr-macsio-drop-piece-to-bottom ()
++    "Move the current piece down until it would collide, then stick it."
++    (while (not (dr-macsio-piece-blocked-p dr-macsio-piece-x
++  					 (1+ dr-macsio-piece-y)
++  					 dr-macsio-piece-rot))
++      (incf dr-macsio-piece-y))
++    (dr-macsio-stick-piece))
++
+   (defun dr-macsio-check-piece-stick (new-x new-y)
+     "Check if piece has stuck."
+     (let* ((tail-pos (dr-macsio-get-pill-tail-pos new-x new-y dr-macsio-piece-rot)))
+       (if (or (dr-macsio-cell-blocked-p new-x new-y)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -405,15 +405,13 @@
+     (dr-macsio-stick-piece))
+
+   (defun dr-macsio-check-piece-stick (new-x new-y)
+     "Check if piece has stuck."
+-    (let* ((tail-pos (dr-macsio-get-pill-tail-pos new-x new-y dr-macsio-piece-rot)))
+-      (if (or (dr-macsio-cell-blocked-p new-x new-y)
+-  	    (dr-macsio-cell-blocked-p (car tail-pos) (cdr tail-pos)))
+-  	;; Can't move there: the piece lands where it currently is.
+-  	(dr-macsio-stick-piece)
+-        (setq dr-macsio-piece-x new-x)
+-        (setq dr-macsio-piece-y new-y))))
++    (if (dr-macsio-piece-blocked-p new-x new-y dr-macsio-piece-rot)
++        ;; Can't move there: the piece lands where it currently is.
++        (dr-macsio-stick-piece)
++      (setq dr-macsio-piece-x new-x)
++      (setq dr-macsio-piece-y new-y)))
+
+   (defun dr-macsio-well-index (x y)
+     "Index into `dr-macsio-things-in-well' for buffer cell X, Y."
+     (+ (* y dr-macsio-well-width) (1- x)))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -266,8 +266,13 @@
+     "Rotate pill clockwise."
+     (interactive)
+     (setq dr-macsio-inputs (append dr-macsio-inputs '((rot . 1)))))
+
++  (defun dr-macsio-move-bottom ()
++    "Drop the pill straight to the bottom of the well."
++    (interactive)
++    (setq dr-macsio-inputs (append dr-macsio-inputs '((bottom)))))
++
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-rotate-next
+
+
+`dr-macsio-move-bottom` is in place in `dr-macsio.org`. It's already bound to `SPC` in the keymap. I haven't loaded or run any of this.
+
+- **`dr-macsio-move-bottom`:** it appends `'(bottom)` to `dr-macsio-inputs`, next to the rotate handlers.
+- **`dr-macsio-drop-piece-to-bottom`:** it moves the piece down one row at a time until the next row would collide, then calls `dr-macsio-stick-piece`.
+- **`bottom` in `dr-macsio-process-inputs`:** a `bottom` input now calls the drop function above.
+- **`dr-macsio-piece-blocked-p`:** this is a new helper that checks head and tail for a given x, y and rotation. `dr-macsio-check-piece-stick` and the bottom drop both use it now.
+
+Two changes in `dr-macsio-process-inputs` and `dr-macsio-update-piece` that you didn't ask for:
+
+- **Return value:** `dr-macsio-process-inputs` now returns non-nil if an input landed the piece. When it does, `dr-macsio-update-piece` skips the rest of that frame. Otherwise the gravity step would run with the old piece's coordinates and move the newly spawned piece to the old piece's row.
+- **Queue handling:** it now pops inputs off the queue one at a time. Anything still queued after a landing was aimed at the old piece, so it's discarded.
+
+I also removed the `(message "Rotate!")` debug line, since it would have fired on every rotation. Say if you want it back.
+
+Good. Now let's implement dr-macsio-move-down following the same pattern. This command just steps the piece down one step immediatley (it can just set dr-macsio-remaining-drop-frames to 0).
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -389,8 +389,11 @@
+   				     args)))
+   	 ((eq op 'bottom)
+   	  (dr-macsio-drop-piece-to-bottom)
+   	  (setq landed t))
++  	 ((eq op 'down)
++  	  ;; Force the gravity step to fire on this frame.
++  	  (setq dr-macsio-remaining-drop-frames 0))
+   	 (t (message "Unhandled %s" op)))))
+       ;; Discard any inputs that were aimed at a piece that has now landed.
+       (setq dr-macsio-inputs nil)
+       landed))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -266,8 +266,13 @@
+     "Rotate pill clockwise."
+     (interactive)
+     (setq dr-macsio-inputs (append dr-macsio-inputs '((rot . 1)))))
+
++  (defun dr-macsio-move-down ()
++    "Step the pill down one row immediately."
++    (interactive)
++    (setq dr-macsio-inputs (append dr-macsio-inputs '((down)))))
++
+   (defun dr-macsio-move-bottom ()
+     "Drop the pill straight to the bottom of the well."
+     (interactive)
+     (setq dr-macsio-inputs (append dr-macsio-inputs '((bottom)))))
+
+
+I added `dr-macsio-move-down` to `dr-macsio.org`. It's already bound to `<down>`, and I haven't run it.
+
+- **`dr-macsio-move-down`:** it appends `'(down)` to `dr-macsio-inputs`, like the other commands.
+- **`down` in `dr-macsio-process-inputs`:** the handler sets `dr-macsio-remaining-drop-frames` to 0. The normal gravity step later in `dr-macsio-update-piece` then fires on that same frame. It moves the piece down one row, or sticks it if the row below is blocked, and resets the drop timer.
+
+Because it goes through the regular gravity path, pressing down more than once in a frame still only moves the piece one row. I also left `landed` alone, since a down step might not land the piece.
+
+Looks good.
+
+For dr-macsio-move-left and -move-right, we should add an input shaped like `'(move -1)` or `'(move 1)` to move left or right. If moving left or right results in a collision, the move should not happen (i.e. trying to push a piece left or right through another piece or the well wall is disallowed).
+
+✱ Grep "defun dr-macsio-update-piece" in dr-macsio.org (1 matches) ▸
+→ Read dr-macsio.org [offset=364, limit=45] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -365,20 +365,21 @@
+ #+BEGIN_SRC elisp
+   (defun dr-macsio-update-piece ()
+     "Update the current piece."
+     ;; handle key inputs
+-    (let ((new-x dr-macsio-piece-x)
+-  	(new-y dr-macsio-piece-y))
+-      ;; If an input landed the piece, a new piece is already in play and
+-      ;; the rest of this frame's update must be skipped.
+-      (unless (dr-macsio-process-inputs new-x new-y)
++    ;; If an input landed the piece, a new piece is already in play and
++    ;; the rest of this frame's update must be skipped.
++    (unless (dr-macsio-process-inputs)
++      ;; Inputs may have moved the piece, so read its position afterwards.
++      (let ((new-x dr-macsio-piece-x)
++  	  (new-y dr-macsio-piece-y))
+         (decf dr-macsio-remaining-drop-frames)
+         (unless (> dr-macsio-remaining-drop-frames 0)
+           (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+           (incf new-y))
+         (dr-macsio-check-piece-stick new-x new-y))))
+
+-  (defun dr-macsio-process-inputs (new-x new-y)
++  (defun dr-macsio-process-inputs ()
+     "Process all inputs in input buffer.
+ Return non-nil if an input caused the current piece to land."
+     (let ((landed nil))
+       (while (and dr-macsio-inputs (not landed))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -388,12 +388,18 @@
+   	     (args (cdr cmd)))
+   	(cond
+   	 ((eq op 'rot)
+   	  (setq dr-macsio-piece-rot (dr-macsio-rotate-pill
+-  				     new-x
+-  				     new-y
++  				     dr-macsio-piece-x
++  				     dr-macsio-piece-y
+   				     dr-macsio-piece-rot
+   				     args)))
++  	 ((eq op 'move)
++  	  (let ((new-x (+ dr-macsio-piece-x (car args))))
++  	    (unless (dr-macsio-piece-blocked-p new-x
++  					       dr-macsio-piece-y
++  					       dr-macsio-piece-rot)
++  	      (setq dr-macsio-piece-x new-x))))
+   	 ((eq op 'bottom)
+   	  (dr-macsio-drop-piece-to-bottom)
+   	  (setq landed t))
+   	 ((eq op 'down)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -266,8 +266,18 @@
+     "Rotate pill clockwise."
+     (interactive)
+     (setq dr-macsio-inputs (append dr-macsio-inputs '((rot . 1)))))
+
++  (defun dr-macsio-move-left ()
++    "Move the pill one column left."
++    (interactive)
++    (setq dr-macsio-inputs (append dr-macsio-inputs '((move -1)))))
++
++  (defun dr-macsio-move-right ()
++    "Move the pill one column right."
++    (interactive)
++    (setq dr-macsio-inputs (append dr-macsio-inputs '((move 1)))))
++
+   (defun dr-macsio-move-down ()
+     "Step the pill down one row immediately."
+     (interactive)
+     (setq dr-macsio-inputs (append dr-macsio-inputs '((down)))))
+
+
+`dr-macsio-move-left` and `dr-macsio-move-right` are now in `dr-macsio.org`, bound to `<left>` and `<right>`. I haven't run them.
+
+- **Commands:** they append `'(move -1)` and `'(move 1)` to `dr-macsio-inputs`.
+- **`move` in `dr-macsio-process-inputs`:** the handler works out the shifted x and checks it with `dr-macsio-piece-blocked-p`, using the piece's current rotation. It only sets `dr-macsio-piece-x` if neither the head nor the tail would collide. Walls and stuck pills both block the move.
+
+One fix was needed along the way. `dr-macsio-update-piece` used to capture the piece's x and y before processing inputs. Without a change, the stick check would have written the old x back and undone every sideways move. It now processes inputs first and reads the position afterwards. Since nothing needs the position passed in any more, `dr-macsio-process-inputs` takes no arguments, and the rotate handler reads `dr-macsio-piece-x` and `dr-macsio-piece-y` directly.
+
+Let's next implement verify rot is sane. Here are the rules for rotation:
+- if rotation would result in a collision, instead of rotating around the head, swap head for tail and try rotating around tail. If that is a valid rotation, use that position as the new position for head and tail (updating x and y and rot to make that true).
+- if swapping head for tail doesn't allow a 1-step rotation, swap the position of head and tail and do a 2-step rotation. This has the effect of swapping the head and tail while keeping the entire pill in place so that it can't change collision.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -360,13 +360,31 @@
+      ((= rot 2) `(,(1- x) . ,y))
+      (t `(,x . ,(1+ y)))))
+
+   (defun dr-macsio-rotate-pill (x y rot rot-dir)
+-    "Rotate pill. return new rotation value."
+-    (let ((new-rot (mod (+ rot rot-dir) 4)))
+-      ;; TODO verify rot is sane
+-      new-rot))
++    "Rotate the pill with head at X, Y and rotation ROT by ROT-DIR (+/-1).
++Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill.
+
++Rotation is attempted in this order:
++1. around the head;
++2. around the tail (the tail stays put and the head moves);
++3. a half-turn in place, which swaps head and tail without moving the
++   pill, so it cannot collide with anything."
++    (let* ((new-rot (mod (+ rot rot-dir) 4))
++  	 (tail-pos (dr-macsio-get-pill-tail-pos x y rot))
++  	 ;; Head position that leaves the tail where it is after rotating.
++  	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
++  			  (car tail-pos) (cdr tail-pos)
++  			  (mod (+ rot rot-dir 2) 4))))
++      (cond
++       ((not (dr-macsio-piece-blocked-p x y new-rot))
++        (list x y new-rot))
++       ((not (dr-macsio-piece-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
++  					new-rot))
++        (list (car pivot-tail-pos) (cdr pivot-tail-pos) new-rot))
++       (t
++        (list (car tail-pos) (cdr tail-pos) (mod (+ rot 2) 4))))))
++
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-rotate-pill
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -415,13 +415,16 @@
+   	     (op (car cmd))
+   	     (args (cdr cmd)))
+   	(cond
+   	 ((eq op 'rot)
+-  	  (setq dr-macsio-piece-rot (dr-macsio-rotate-pill
+-  				     dr-macsio-piece-x
+-  				     dr-macsio-piece-y
+-  				     dr-macsio-piece-rot
+-  				     args)))
++  	  (pcase-let ((`(,x ,y ,rot) (dr-macsio-rotate-pill
++  				      dr-macsio-piece-x
++  				      dr-macsio-piece-y
++  				      dr-macsio-piece-rot
++  				      args)))
++  	    (setq dr-macsio-piece-x x
++  		  dr-macsio-piece-y y
++  		  dr-macsio-piece-rot rot)))
+   	 ((eq op 'move)
+   	  (let ((new-x (+ dr-macsio-piece-x (car args))))
+   	    (unless (dr-macsio-piece-blocked-p new-x
+   					       dr-macsio-piece-y
+
+
+I replaced the rotation TODO in `dr-macsio-rotate-pill` in `dr-macsio.org`. I haven't run it. It now returns `(NEW-X NEW-Y NEW-ROT)` for the head instead of just a rotation, and the `rot` handler in `dr-macsio-process-inputs` sets all three.
+
+1. **Rotate around the head:** if the rotated pill doesn't collide, the head stays put and only the rotation changes.
+2. **Rotate around the tail:** if step 1 collides, the tail stays where it is and the head moves to the matching cell. The new rotation is the same as in step 1. I used this layout so the colors stay attached to their cells, and the head cell keeps the head color.
+3. **Swap in place:** if step 2 also collides, the head becomes the old tail cell and the rotation turns by 2. The same two cells are occupied and the colors trade places, so it can't collide.
+
+All collision checks go through `dr-macsio-piece-blocked-p`, so walls, the floor and stuck pills all count.
+
+Because the head can move in step 2, the pill's x and y can change during a rotation. That is only visible against the stuck-pill check on the next gravity step, which uses the updated position. The same goes for the half-turn in step 3.
+
+Good. One last thing: a rotation resulting in a head or tail with y-coordinate < 0 should count as a collision also and is not a valid rotation.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -369,8 +369,19 @@
+
+   (defun dr-macsio-rotate-pill (x y rot rot-dir)
+     "Rotate the pill with head at X, Y and rotation ROT by ROT-DIR (+/-1).
+ Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill."
++    (cl-flet ((blocked-p (x y rot)
++  		(let ((tail (dr-macsio-get-pill-tail-pos x y rot)))
++  		  ;; Rotating above the top of the well is not allowed.
++  		  (or (< y 0)
++  		      (< (cdr tail) 0)
++  		      (dr-macsio-piece-blocked-p x y rot)))))
++      (dr-macsio--rotate-pill x y rot rot-dir #'blocked-p)))
++
++  (defun dr-macsio--rotate-pill (x y rot rot-dir blocked-p)
++    "Implementation of `dr-macsio-rotate-pill'.
++BLOCKED-P is a function of (X Y ROT) that says if a pill position is invalid."
+     (let* ((new-rot (mod (+ rot rot-dir) 4))
+   	 (tail-pos (dr-macsio-get-pill-tail-pos x y rot))
+   	 ;; Head position that leaves the tail where it is after rotating.
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -387,12 +387,12 @@
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+   			  (car tail-pos) (cdr tail-pos)
+   			  (mod (+ rot rot-dir 2) 4))))
+       (cond
+-       ((not (dr-macsio-piece-blocked-p x y new-rot))
++       ((not (funcall blocked-p x y new-rot))
+         (list x y new-rot))
+-       ((not (dr-macsio-piece-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
+-  					new-rot))
++       ((not (funcall blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
++  		      new-rot))
+         (list (car pivot-tail-pos) (cdr pivot-tail-pos) new-rot))
+        (t
+         (list (car tail-pos) (cdr tail-pos) (mod (+ rot 2) 4))))))
+
+
+
+✱ Grep "defun dr-macsio-rotate-pill" in dr-macsio.org (1 matches) ▸
+→ Read dr-macsio.org [offset=368, limit=42] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -366,22 +366,25 @@
+      ((= rot 1) `(,x . ,(1- y)))
+      ((= rot 2) `(,(1- x) . ,y))
+      (t `(,x . ,(1+ y)))))
+
++  (defun dr-macsio-rotation-blocked-p (x y rot)
++    "Non-nil if a pill at X, Y, ROT is not a valid result of a rotation.
++Like `dr-macsio-piece-blocked-p', but a head or tail above the top of the
++well (negative y) also counts as blocked."
++    (or (< y 0)
++        (< (cdr (dr-macsio-get-pill-tail-pos x y rot)) 0)
++        (dr-macsio-piece-blocked-p x y rot)))
++
+   (defun dr-macsio-rotate-pill (x y rot rot-dir)
+     "Rotate the pill with head at X, Y and rotation ROT by ROT-DIR (+/-1).
+-Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill."
+-    (cl-flet ((blocked-p (x y rot)
+-  		(let ((tail (dr-macsio-get-pill-tail-pos x y rot)))
+-  		  ;; Rotating above the top of the well is not allowed.
+-  		  (or (< y 0)
+-  		      (< (cdr tail) 0)
+-  		      (dr-macsio-piece-blocked-p x y rot)))))
+-      (dr-macsio--rotate-pill x y rot rot-dir #'blocked-p)))
++Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill.
+
+-  (defun dr-macsio--rotate-pill (x y rot rot-dir blocked-p)
+-    "Implementation of `dr-macsio-rotate-pill'.
+-BLOCKED-P is a function of (X Y ROT) that says if a pill position is invalid."
++Rotation is attempted in this order:
++1. around the head;
++2. around the tail (the tail stays put and the head moves);
++3. a half-turn in place, which swaps head and tail without moving the
++   pill, so it cannot collide with anything."
+     (let* ((new-rot (mod (+ rot rot-dir) 4))
+   	 (tail-pos (dr-macsio-get-pill-tail-pos x y rot))
+   	 ;; Head position that leaves the tail where it is after rotating.
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -390,12 +390,12 @@
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+   			  (car tail-pos) (cdr tail-pos)
+   			  (mod (+ rot rot-dir 2) 4))))
+       (cond
+-       ((not (funcall blocked-p x y new-rot))
++       ((not (dr-macsio-rotation-blocked-p x y new-rot))
+         (list x y new-rot))
+-       ((not (funcall blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
+-  		      new-rot))
++       ((not (dr-macsio-rotation-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
++  					 new-rot))
+         (list (car pivot-tail-pos) (cdr pivot-tail-pos) new-rot))
+        (t
+         (list (car tail-pos) (cdr tail-pos) (mod (+ rot 2) 4))))))
+
+
+
+A rotation that would leave the head or tail above the top of the well (y < 0) now counts as a collision. I haven't run it.
+
+I added `dr-macsio-rotation-blocked-p` in `dr-macsio.org`. It reports a collision if the head or tail would have y < 0, or if `dr-macsio-piece-blocked-p` reports one. `dr-macsio-rotate-pill` uses it for both the head-pivot and tail-pivot attempts. If both fail, the half-turn in place still applies. That keeps the same two cells occupied, so it's always valid.
+
+I left `dr-macsio-piece-blocked-p` alone, so left/right moves and gravity still treat y < 0 as open. Only rotation has the stricter rule.
+
+While making this edit I briefly broke the `dr-macsio-rotate-pill` docstring and then restored it. The final version has the full three-step docstring.
+
+Can you consolidate piece-blocked-p and rotatoin-blocked-p? there is no way to move up so there is no concern about the new rule being stricter.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -366,16 +366,8 @@
+      ((= rot 1) `(,x . ,(1- y)))
+      ((= rot 2) `(,(1- x) . ,y))
+      (t `(,x . ,(1+ y)))))
+
+-  (defun dr-macsio-rotation-blocked-p (x y rot)
+-    "Non-nil if a pill at X, Y, ROT is not a valid result of a rotation.
+-Like `dr-macsio-piece-blocked-p', but a head or tail above the top of the
+-well (negative y) also counts as blocked."
+-    (or (< y 0)
+-        (< (cdr (dr-macsio-get-pill-tail-pos x y rot)) 0)
+-        (dr-macsio-piece-blocked-p x y rot)))
+-
+   (defun dr-macsio-rotate-pill (x y rot rot-dir)
+     "Rotate the pill with head at X, Y and rotation ROT by ROT-DIR (+/-1).
+ Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill.
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -382,12 +382,12 @@
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+   			  (car tail-pos) (cdr tail-pos)
+   			  (mod (+ rot rot-dir 2) 4))))
+       (cond
+-       ((not (dr-macsio-rotation-blocked-p x y new-rot))
++       ((not (dr-macsio-piece-blocked-p x y new-rot))
+         (list x y new-rot))
+-       ((not (dr-macsio-rotation-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
+-  					 new-rot))
++       ((not (dr-macsio-piece-blocked-p (car pivot-tail-pos) (cdr pivot-tail-pos)
++  					new-rot))
+         (list (car pivot-tail-pos) (cdr pivot-tail-pos) new-rot))
+        (t
+         (list (car tail-pos) (cdr tail-pos) (mod (+ rot 2) 4))))))
+
+
+✱ Grep "defun dr-macsio-(piece-blocked-p|cell-blocked-p)" in dr-macsio.org (2 matches) ▸
+→ Read dr-macsio.org [offset=449, limit=40] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -475,13 +475,13 @@
+     (+ (* y dr-macsio-well-width) (1- x)))
+
+   (defun dr-macsio-cell-blocked-p (x y)
+     "Non-nil if buffer cell X, Y is outside the well or holds a stuck piece.
+-Cells above the top of the well (negative Y) count as open."
++Pieces never move up, so cells above the top of the well (negative Y)
++count as outside the well."
+     (cond
+-     ((>= y dr-macsio-well-height) t)
++     ((or (< y 0) (>= y dr-macsio-well-height)) t)
+      ((or (< x 1) (> x dr-macsio-well-width)) t)
+-     ((< y 0) nil)
+      (t (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
+
+   (defun dr-macsio-stick-piece ()
+     "Record the current piece in the well and drop a new one."
+
+
+I merged the two checks in `dr-macsio.org`. I haven't run it.
+
+- **Removed:** `dr-macsio-rotation-blocked-p` is gone, and `dr-macsio-rotate-pill` calls `dr-macsio-piece-blocked-p` again.
+- **Changed:** the stricter rule lives in `dr-macsio-cell-blocked-p`. A cell with y < 0 is now outside the well, so it's blocked, along with the floor, the side walls and stuck pills. `dr-macsio-piece-blocked-p` picks that up for free through its head and tail checks.
+
+A newly spawned pill at y = 0 with rotation 0 or 2 is unaffected, because both its cells are at y = 0. The `y >= 0` guard in `dr-macsio-stick-piece` is now redundant, but I left it in since it's harmless.
+
+You can also shorten the dr-macsio-rotate-pill docstring. I am using the literate programming approach so details of algorithm go in the non-executed text above the #+BEGIN_SRC elisp divider.
+
+→ Read dr-macsio.org [offset=350, limit=50] ▸
+The prose above the block already covers the algorithm, so I'll trim the docstring to the contract.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -367,16 +367,9 @@
+      ((= rot 2) `(,(1- x) . ,y))
+      (t `(,x . ,(1+ y)))))
+
+   (defun dr-macsio-rotate-pill (x y rot rot-dir)
+-    "Rotate the pill with head at X, Y and rotation ROT by ROT-DIR (+/-1).
+-Return a list (NEW-X NEW-Y NEW-ROT) for the head of the rotated pill.
+-
+-Rotation is attempted in this order:
+-1. around the head;
+-2. around the tail (the tail stays put and the head moves);
+-3. a half-turn in place, which swaps head and tail without moving the
+-   pill, so it cannot collide with anything."
++    "Rotate pill at X, Y, ROT by ROT-DIR. Return (NEW-X NEW-Y NEW-ROT)."
+     (let* ((new-rot (mod (+ rot rot-dir) 4))
+   	 (tail-pos (dr-macsio-get-pill-tail-pos x y rot))
+   	 ;; Head position that leaves the tail where it is after rotating.
+   	 (pivot-tail-pos (dr-macsio-get-pill-tail-pos
+
+
+I shortened the `dr-macsio-rotate-pill` docstring in `dr-macsio.org` to one line: "Rotate pill at X, Y, ROT by ROT-DIR. Return (NEW-X NEW-Y NEW-ROT)." The three-step description already sits in the "On rotation" text above the source block, so nothing is lost.
+
+Good. Let's next implement board clearing.
+
+When a pill sticks, check the configuration of the board for the rows and columns containing the newly-stuck head and tail. If four or more cells in a row or column share a color, set those cells to empty. Note that since the only change to the board is the new pill sticking, you need only check cells that could be within a 4-block range of the sticking pill's pieces.
+
+→ Read dr-macsio.org [offset=425, limit=80] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -491,10 +491,60 @@
+   	(when (and (>= y 0) (< y dr-macsio-well-height))
+   	  (aset dr-macsio-things-in-well
+   		(dr-macsio-well-index x y)
+   		(dr-macsio-pill-sprite-for-color color)))))
++      (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
++  				     cells))
+       (dr-macsio-drop-new-piece)))
+
++  (defun dr-macsio-sprite-color (sprite)
++    "Color index (0=red, 1=yellow, 2=blue) of SPRITE, or nil if it has none."
++    (cond
++     ((null sprite) nil)
++     ((<= dr-macsio-sprite-ids--pill-min sprite dr-macsio-sprite-ids--pill-max)
++      (- sprite dr-macsio-sprite-ids--pill-min))
++     ((<= dr-macsio-sprite-ids--virus-min sprite dr-macsio-sprite-ids--virus-max)
++      (- sprite dr-macsio-sprite-ids--virus-min))))
++
++  (defun dr-macsio-well-color-at (x y)
++    "Color of the thing at buffer cell X, Y, or nil if empty or out of bounds."
++    (and (<= 1 x dr-macsio-well-width)
++         (<= 0 y (1- dr-macsio-well-height))
++         (dr-macsio-sprite-color
++          (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
++
++  (defun dr-macsio-run-through (x y dx dy)
++    "Cells (X . Y) in the same-colored run through X, Y along direction DX, DY.
++Return nil if X, Y is empty."
++    (let ((color (dr-macsio-well-color-at x y))
++  	(cells nil))
++      (when color
++        (push (cons x y) cells)
++        (dolist (sign '(1 -1))
++  	(let ((cx (+ x (* sign dx)))
++  	      (cy (+ y (* sign dy))))
++  	  (while (eql (dr-macsio-well-color-at cx cy) color)
++  	    (push (cons cx cy) cells)
++  	    (setq cx (+ cx (* sign dx))
++  		  cy (+ cy (* sign dy)))))))
++      cells))
++
++  (defun dr-macsio-clear-matches (positions)
++    "Clear runs of 4+ same-colored cells passing through POSITIONS.
++POSITIONS is a list of (X . Y) buffer cells that just changed."
++    (let ((to-clear nil))
++      (dolist (pos positions)
++        (dolist (dir '((1 . 0) (0 . 1)))
++  	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
++  					  (car dir) (cdr dir))))
++  	  (when (>= (length run) 4)
++  	    (setq to-clear (append run to-clear))))))
++      ;; Clear only after all checks so a clear can't hide a match.
++      (dolist (cell to-clear)
++        (aset dr-macsio-things-in-well
++  	    (dr-macsio-well-index (car cell) (cdr cell))
++  	    nil))))
++
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     ;; TODO: check for game over
+     (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -350,8 +350,17 @@
+ - We'll want sprites for that
+ - in addition to a field of state tracking pill (and virus) color, we want a
+   second one tracking pill orientation.
+
++*On clearing*
++When a pill sticks, only the rows and columns through its two cells can have
++changed. For each new cell and each of the two axes, we walk outward in both
++directions while the color matches (which never looks further than needed). If
++the run, including the new cell, is 4 or more long, all of its cells are
++emptied. Clears are collected first and applied afterwards, so a pill that
++completes a row and a column at once clears both. Viruses count toward runs
++using their color, same as pills.
++
+ *On rotation*
+ Rotation is attempted in this order:
+ 1. around the head;
+ 2. around the tail (the tail stays put and the head moves);
+
+
+Board clearing is in `dr-macsio.org`. I haven't loaded or run it, and I didn't test any clear cases.
+
+When a pill sticks, `dr-macsio-stick-piece` calls `dr-macsio-clear-matches` with the head and tail cells before it spawns the next piece.
+
+- **`dr-macsio-clear-matches`:** for each new cell, it checks the horizontal and vertical runs through that cell. Any run of 4 or more has its cells set to `nil`.
+- **`dr-macsio-run-through`:** it collects the same-colored run through a cell by walking outward in both directions until the color changes, a cell is empty, or the edge of the well is reached. It never looks further than the run needs.
+- **`dr-macsio-well-color-at`:** it returns a cell's color index, or `nil` if the cell is empty or out of bounds.
+- **`dr-macsio-sprite-color`:** it converts a sprite ID to a color index. Viruses map to the same colors as pills, so they'll count toward runs once they exist.
+
+Clears are collected first and applied after both cells are checked. If one pill completes both a row and a column, both clear. The head and tail can also both be part of the same run without being counted twice.
+
+I added an "On clearing" section above the source block describing this, in line with your literate-programming approach.
+
+Nothing falls after a clear yet. Pills above a cleared cell stay where they are until you add gravity for loose pieces.
+
+Rotate the following ASCII art 90 degrees counterclockwise.
+
+      "................"
+      "....########...."
+      "...####....##..."
+      "..#######...##.."
+      ".#########...##."
+      ".##########..##."
+      ".##########..##."
+      ".###########.##."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".#............#."
+
+
+Rotated 90° counterclockwise:
+
+```
+      "................"
+      "....############"
+      "...############."
+      "..##....#######."
+      ".##....########."
+      ".#...##########."
+      ".#..###########."
+      ".#.############."
+      ".#.############."
+      ".##############."
+      ".##############."
+      ".##############."
+      "..#############."
+      "...############."
+      "....############"
+      "................"
+```
+
+Each new row is an old column read top to bottom, starting with the old rightmost column as the new top row. I did this by hand and haven't run it, so it's worth a quick look at the picture. I can generate it with a short elisp function so the result is checked.
+
+That's very good. Let's flip that output horizontally also.
+
+Flipped horizontally:
+
+```
+      "................"
+      "############...."
+      ".############..."
+      ".#######....##.."
+      ".########....##."
+      ".##########...#."
+      ".###########..#."
+      ".############.#."
+      ".############.#."
+      ".##############."
+      ".##############."
+      ".##############."
+      ".#############.."
+      ".############..."
+      "############...."
+      "................"
+```
+
+This is each row of the previous output reversed. I did it by hand and haven't run it.
+
+Looks good. I've used those to add pill_up, pill_down, pill_left, and pill_right pill images to the dr-macsio-dir directory.
+
+Let's add bindings for those sprites to the display options. Note that we will want each of them in red, yellow, and blue.
+
+We aren't using them yet, we just want sprite IDs and options for each of them.
+
+The new consts for up down left and right pill directions can sit after pill-blue (and should be clustered as the current pills are: up-red,up-yellow, up-blue, left-red, etc.)
+
+✱ Glob "*" in dr-macsio-sprites (6 matches) ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -23,8 +23,24 @@
+   (defconst dr-macsio-pill-xbm
+   (expand-file-name "pill.xbm" dr-macsio-dir)
+   "Path to the 16x16 pill XBM sprite.")
+
++  (defconst dr-macsio-pill-up-xbm
++    (expand-file-name "pill_up.xbm" dr-macsio-dir)
++    "Path to the 16x16 XBM sprite for a pill half with its partner above.")
++
++  (defconst dr-macsio-pill-left-xbm
++    (expand-file-name "pill_left.xbm" dr-macsio-dir)
++    "Path to the 16x16 XBM sprite for a pill half with its partner to the left.")
++
++  (defconst dr-macsio-pill-down-xbm
++    (expand-file-name "pill_down.xbm" dr-macsio-dir)
++    "Path to the 16x16 XBM sprite for a pill half with its partner below.")
++
++  (defconst dr-macsio-pill-right-xbm
++    (expand-file-name "pill_right.xbm" dr-macsio-dir)
++    "Path to the 16x16 XBM sprite for a pill half with its partner to the right.")
++
+   (defconst dr-macsio-game-tick (/ 1.0 30.0)
+     "Time interval between ticks.")
+
+   (defcustom dr-macsio-buffer-width 30
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -112,17 +112,45 @@
+ (defconst dr-macsio-sprite-ids--pill-red 1)
+ (defconst dr-macsio-sprite-ids--pill-yellow 2)
+ (defconst dr-macsio-sprite-ids--pill-blue 3)
+
+-(defconst dr-macsio-sprite-ids--virus-min 4)
+-(defconst dr-macsio-sprite-ids--virus-max 6)
++(defconst dr-macsio-sprite-ids--pill-up-min 4)
++(defconst dr-macsio-sprite-ids--pill-up-max 6)
+
+-(defconst dr-macsio-sprite-ids--virus-red 4)
+-(defconst dr-macsio-sprite-ids--virus-yellow 5)
+-(defconst dr-macsio-sprite-ids--virus-blue 6)
++(defconst dr-macsio-sprite-ids--pill-up-red 4)
++(defconst dr-macsio-sprite-ids--pill-up-yellow 5)
++(defconst dr-macsio-sprite-ids--pill-up-blue 6)
+
+-(defconst dr-macsio-sprite-ids--blank 7)
+-(defconst dr-macsio-sprite-ids--wall 8)
++(defconst dr-macsio-sprite-ids--pill-left-min 7)
++(defconst dr-macsio-sprite-ids--pill-left-max 9)
++
++(defconst dr-macsio-sprite-ids--pill-left-red 7)
++(defconst dr-macsio-sprite-ids--pill-left-yellow 8)
++(defconst dr-macsio-sprite-ids--pill-left-blue 9)
++
++(defconst dr-macsio-sprite-ids--pill-down-min 10)
++(defconst dr-macsio-sprite-ids--pill-down-max 12)
++
++(defconst dr-macsio-sprite-ids--pill-down-red 10)
++(defconst dr-macsio-sprite-ids--pill-down-yellow 11)
++(defconst dr-macsio-sprite-ids--pill-down-blue 12)
++
++(defconst dr-macsio-sprite-ids--pill-right-min 13)
++(defconst dr-macsio-sprite-ids--pill-right-max 15)
++
++(defconst dr-macsio-sprite-ids--pill-right-red 13)
++(defconst dr-macsio-sprite-ids--pill-right-yellow 14)
++(defconst dr-macsio-sprite-ids--pill-right-blue 15)
++
++(defconst dr-macsio-sprite-ids--virus-min 16)
++(defconst dr-macsio-sprite-ids--virus-max 18)
++
++(defconst dr-macsio-sprite-ids--virus-red 16)
++(defconst dr-macsio-sprite-ids--virus-yellow 17)
++(defconst dr-macsio-sprite-ids--virus-blue 18)
++
++(defconst dr-macsio-sprite-ids--blank 19)
++(defconst dr-macsio-sprite-ids--wall 20)
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-sprite-ids--wall
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -195,11 +195,13 @@
+         (color-tty mono-tty))
+        (((glyph color-x) [0.5 0.5 0.5])
+         (color-tty "gray"))))
+
+-  (defun dr-macsio-sprite-options-for-pill (color)
+-    "Display options for a pill. COLOR is 0=red, 1-yellow, 2=blue."
+-    `(((glyph ,(dr-macsio-colored-glyph dr-macsio-pill-xbm (nth color dr-macsio-x-colors)))
++  (defun dr-macsio-sprite-options-for-pill (color &optional xbm-file)
++    "Display options for a pill. COLOR is 0=red, 1-yellow, 2=blue.
++XBM-FILE is the sprite to use, defaulting to `dr-macsio-pill-xbm'."
++    `(((glyph ,(dr-macsio-colored-glyph (or xbm-file dr-macsio-pill-xbm)
++  					(nth color dr-macsio-x-colors)))
+        (t ?#))
+       ((color-x color-x)
+        (mono-x mono-x)
+        (color-tty color-tty))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -229,8 +229,20 @@
+   		  ((= c dr-macsio-sprite-ids--wall)
+   		   dr-macsio-sprite-options--wall)
+   		  ((and (>= c dr-macsio-sprite-ids--pill-min) (<= c dr-macsio-sprite-ids--pill-max))
+   		   (dr-macsio-sprite-options-for-pill (- c dr-macsio-sprite-ids--pill-min)))
++  		  ((<= dr-macsio-sprite-ids--pill-up-min c dr-macsio-sprite-ids--pill-up-max)
++  		   (dr-macsio-sprite-options-for-pill
++  		    (- c dr-macsio-sprite-ids--pill-up-min) dr-macsio-pill-up-xbm))
++  		  ((<= dr-macsio-sprite-ids--pill-left-min c dr-macsio-sprite-ids--pill-left-max)
++  		   (dr-macsio-sprite-options-for-pill
++  		    (- c dr-macsio-sprite-ids--pill-left-min) dr-macsio-pill-left-xbm))
++  		  ((<= dr-macsio-sprite-ids--pill-down-min c dr-macsio-sprite-ids--pill-down-max)
++  		   (dr-macsio-sprite-options-for-pill
++  		    (- c dr-macsio-sprite-ids--pill-down-min) dr-macsio-pill-down-xbm))
++  		  ((<= dr-macsio-sprite-ids--pill-right-min c dr-macsio-sprite-ids--pill-right-max)
++  		   (dr-macsio-sprite-options-for-pill
++  		    (- c dr-macsio-sprite-ids--pill-right-min) dr-macsio-pill-right-xbm))
+   		  ((and (>= c dr-macsio-sprite-ids--virus-min) (<= c dr-macsio-sprite-ids--virus-max))
+   		   (dr-macsio-sprite-options-for-virus (- c dr-macsio-sprite-ids--virus-min)))
+   		  (t '(nil nil nil)))))
+       vec))
+
+
+I added sprite IDs and display options for the four directional pills in `dr-macsio.org`, each in red, yellow and blue. I haven't loaded or run it, and I didn't open the XBM files.
+
+- **Sprite files:** the four new `defconst`s for `pill_up.xbm`, `pill_left.xbm`, `pill_down.xbm` and `pill_right.xbm` sit next to `dr-macsio-pill-xbm`.
+- **Sprite IDs:** each direction has red, yellow and blue IDs plus `-min` and `-max`, clustered the same way as the plain pills. They sit right after pill-blue in this order: up (4–6), left (7–9), down (10–12), right (13–15). I took that order from your example, which put left after up. It's arbitrary, so reorder if you like.
+- **Renumbering:** the virus IDs moved to 16–18, blank to 19 and wall to 20. Everything else refers to them by constant name, so nothing else needed changing. The display-options vector has 256 slots, so the new range fits.
+- **Display options:** `dr-macsio-sprite-options-for-pill` takes an optional `xbm-file`, defaulting to the plain pill sprite. `dr-macsio-display-options` has a clause for each direction range that passes the matching file.
+
+`dr-macsio-sprite-color` doesn't know about the directional IDs yet, so it returns `nil` for them. If one lands in `dr-macsio-things-in-well` before you update it, board clearing will ignore that cell. Say if you want me to add them to it now.
+
+Let's use these sprites but just for the pill while it's dropping. Break out this new rendering logic into a subheading under `** Rendering functions`, `*** Current pill plotting.` Remember to use the BEGIN_SRC and END_SRC tags to make the code executable.
+
+So when we render the pill, the direction of the other half of the pill will determine what sprite is used. For example, if rotation is 0, head will use the right variant and the tail will use left. If rotation is 1, head will use the up variant of the sprite and tail will use down. And so on.
+
+✱ Grep "Rendering functions|defun dr-macsio-plot-piece|\*\* Pill motion" in dr-macsio.org (3 matches) ▸
+→ Read dr-macsio.org [offset=365, limit=42] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -380,23 +380,54 @@
+   			 (or (aref dr-macsio-things-in-well
+   				   (dr-macsio-well-index (1+ x) y))
+   			     dr-macsio-sprite-ids--blank)))))
+
++#+END_SRC
++
++#+RESULTS:
++: dr-macsio-plot-well
++
++*** Current pill plotting.
++
++While a pill is dropping, each half is drawn with the sprite variant that points
++toward the other half. The tail sits at the head position offset by the
++rotation (0 = right, 1 = up, 2 = left, 3 = down), so the head uses the variant
++for that direction and the tail uses the opposite one.
++
++#+BEGIN_SRC elisp
++  (defconst dr-macsio-head-directions '(right up left down)
++    "Direction of the pill's other half from the head, indexed by rotation.")
++
++  (defconst dr-macsio-tail-directions '(left down right up)
++    "Direction of the pill's other half from the tail, indexed by rotation.")
++
++  (defun dr-macsio-directional-pill-sprite (color direction)
++    "Get sprite for COLOR whose other half is in DIRECTION.
++DIRECTION is one of `up', `left', `down' or `right'."
++    (+ color
++       (cond
++        ((eq direction 'up) dr-macsio-sprite-ids--pill-up-min)
++        ((eq direction 'left) dr-macsio-sprite-ids--pill-left-min)
++        ((eq direction 'down) dr-macsio-sprite-ids--pill-down-min)
++        ((eq direction 'right) dr-macsio-sprite-ids--pill-right-min)
++        (t (error "Unknown pill direction %s" direction)))))
++
+   (defun dr-macsio-plot-piece ()
+     "Plot the current piece."
+-    (let* ((color-head (car dr-macsio-piece-color))
+-  	(color-tail (cdr dr-macsio-piece-color))
+-  	(head-x dr-macsio-piece-x)
+-  	(head-y dr-macsio-piece-y)
+-  	(tail-pos (dr-macsio-get-pill-tail-pos head-x head-y dr-macsio-piece-rot))
+-  	(tail-x (car tail-pos))
+-  	(tail-y (cdr tail-pos)))
+-
++    (let* ((rot dr-macsio-piece-rot)
++  	 (head-x dr-macsio-piece-x)
++  	 (head-y dr-macsio-piece-y)
++  	 (tail-pos (dr-macsio-get-pill-tail-pos head-x head-y rot))
++  	 (tail-x (car tail-pos))
++  	 (tail-y (cdr tail-pos)))
+       (gamegrid-set-cell head-x head-y
+-  		       (dr-macsio-pill-sprite-for-color color-head))
++  		       (dr-macsio-directional-pill-sprite
++  			(car dr-macsio-piece-color)
++  			(nth rot dr-macsio-head-directions)))
+       (gamegrid-set-cell tail-x tail-y
+-  		       (dr-macsio-pill-sprite-for-color color-tail))))
+-
++  		       (dr-macsio-directional-pill-sprite
++  			(cdr dr-macsio-piece-color)
++  			(nth rot dr-macsio-tail-directions)))))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-plot-piece
+
+
+I moved `dr-macsio-plot-piece` into a new `*** Current pill plotting.` subheading under `** Rendering functions`, with its own `BEGIN_SRC`/`END_SRC` block. I haven't loaded or run it. A short paragraph above the block explains the direction rule.
+
+- **Rendering rule:** each half is drawn with the variant that points toward its partner, so rotation 0 gives head right and tail left, and rotation 1 gives head up and tail down. The full mapping is in two constants indexed by rotation. `dr-macsio-head-directions` is `(right up left down)` and `dr-macsio-tail-directions` is `(left down right up)`.
+- **`dr-macsio-directional-pill-sprite`:** it takes a color and a direction and returns the sprite ID, using each direction's `-min` ID plus the color index. An unknown direction raises an error.
+- **Stuck pills:** these are unchanged. `dr-macsio-stick-piece` still stores the plain pill sprites, so landed pills render as before.
+
+I removed `dr-macsio-plot-piece` from the first rendering block and updated its `#+RESULTS:` line to `dr-macsio-plot-well`.
+
+Now, so we can track the pill connections in the well, let's add a defvar-local for dr-macsio-connections-in-well. That will record, for each cell in the well, which direction it is linked: 0 for none, 1 for right, 2 for up, 3 for left, 4 for down.
+
+Record that information when a pill sticks, clear it to 0 when a cell is cleared, and combine that value and the color value from dr-macsio-things-in-well to determine which pill sprite to render for the pills in the well.
+
+✱ Grep "defun dr-macsio-stick-piece" in dr-macsio.org (1 matches) ▸
+→ Read dr-macsio.org [offset=577, limit=70] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -577,20 +577,29 @@
+   (defun dr-macsio-stick-piece ()
+     "Record the current piece in the well and drop a new one."
+     (let* ((tail-pos (dr-macsio-get-pill-tail-pos
+   		    dr-macsio-piece-x dr-macsio-piece-y dr-macsio-piece-rot))
++  	 (rot dr-macsio-piece-rot)
++  	 ;; Each cell is (X Y COLOR LINK). The head links toward the tail
++  	 ;; and vice versa; link codes are in the same order as rotations.
+   	 (cells `((,dr-macsio-piece-x ,dr-macsio-piece-y
+-  		   ,(car dr-macsio-piece-color))
++  		   ,(car dr-macsio-piece-color)
++  		   ,(1+ rot))
+   		  (,(car tail-pos) ,(cdr tail-pos)
+-  		   ,(cdr dr-macsio-piece-color)))))
++  		   ,(cdr dr-macsio-piece-color)
++  		   ,(1+ (mod (+ rot 2) 4))))))
+       (dolist (cell cells)
+         (let ((x (nth 0 cell))
+   	    (y (nth 1 cell))
+-  	    (color (nth 2 cell)))
++  	    (color (nth 2 cell))
++  	    (link (nth 3 cell)))
+   	(when (and (>= y 0) (< y dr-macsio-well-height))
+   	  (aset dr-macsio-things-in-well
+   		(dr-macsio-well-index x y)
+-  		(dr-macsio-pill-sprite-for-color color)))))
++  		(dr-macsio-pill-sprite-for-color color))
++  	  (aset dr-macsio-connections-in-well
++  		(dr-macsio-well-index x y)
++  		link))))
+       (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+   				     cells))
+       (dr-macsio-drop-new-piece)))
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -646,11 +646,23 @@
+   	  (when (>= (length run) 4)
+   	    (setq to-clear (append run to-clear))))))
+       ;; Clear only after all checks so a clear can't hide a match.
+       (dolist (cell to-clear)
+-        (aset dr-macsio-things-in-well
+-  	    (dr-macsio-well-index (car cell) (cdr cell))
+-  	    nil))))
++        (let* ((index (dr-macsio-well-index (car cell) (cdr cell)))
++  	     (offset (nth (aref dr-macsio-connections-in-well index)
++  			  dr-macsio-connection-offsets))
++  	     (partner-x (+ (car cell) (car offset)))
++  	     (partner-y (+ (cdr cell) (cdr offset))))
++  	(aset dr-macsio-things-in-well index nil)
++  	(aset dr-macsio-connections-in-well index 0)
++  	;; The other half of this pill (if any) is no longer linked to anything.
++  	(when (and (/= (aref dr-macsio-connections-in-well index) 0)
++  		   nil)
++  	  nil)
++  	(when (and offset (not (equal offset '(0 . 0))))
++  	  (aset dr-macsio-connections-in-well
++  		(dr-macsio-well-index partner-x partner-y)
++  		0))))))
+
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     ;; TODO: check for game over
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -654,12 +654,9 @@
+   	     (partner-y (+ (cdr cell) (cdr offset))))
+   	(aset dr-macsio-things-in-well index nil)
+   	(aset dr-macsio-connections-in-well index 0)
+   	;; The other half of this pill (if any) is no longer linked to anything.
+-  	(when (and (/= (aref dr-macsio-connections-in-well index) 0)
+-  		   nil)
+-  	  nil)
+-  	(when (and offset (not (equal offset '(0 . 0))))
++  	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index partner-x partner-y)
+   		0))))))
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -270,8 +270,22 @@
+
+   (defun dr-macsio-make-empty-well ()
+     "Return a fresh, empty well-contents vector."
+     (make-vector (* dr-macsio-well-width dr-macsio-well-height) nil))
++
++  (defvar-local dr-macsio-connections-in-well nil
++    "Link direction of each cell of the well, indexed like `dr-macsio-things-in-well'.
++0 = not linked, 1 = linked right, 2 = up, 3 = left, 4 = down.")
++
++  (defconst dr-macsio-connection-directions '(right up left down)
++    "Direction named by link codes 1-4 (subtract 1 to index).")
++
++  (defconst dr-macsio-connection-offsets '((0 . 0) (1 . 0) (0 . -1) (-1 . 0) (0 . 1))
++    "(DX . DY) to the linked cell, indexed by link code.")
++
++  (defun dr-macsio-make-empty-connections ()
++    "Return a fresh connections vector with nothing linked."
++    (make-vector (* dr-macsio-well-width dr-macsio-well-height) 0))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-make-empty-well
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -303,8 +303,9 @@
+   	(setq dr-macsio-piece-x 4)
+   	(setq dr-macsio-piece-y 0)
+   	(setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+   	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
++  	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
+   	;; TODO clear remaining game state
+   	(use-local-map dr-macsio-mode-map)
+   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -390,13 +390,27 @@
+   (defun dr-macsio-plot-well ()
+     "Plot the contents of the well."
+     (dotimes (x dr-macsio-well-width)
+       (dotimes (y dr-macsio-well-height)
+-        (gamegrid-set-cell (1+ x) y
+-  			 (or (aref dr-macsio-things-in-well
+-  				   (dr-macsio-well-index (1+ x) y))
+-  			     dr-macsio-sprite-ids--blank)))))
++        (let ((index (dr-macsio-well-index (1+ x) y)))
++  	(gamegrid-set-cell (1+ x) y
++  			   (dr-macsio-well-cell-sprite
++  			    (aref dr-macsio-things-in-well index)
++  			    (aref dr-macsio-connections-in-well index)))))))
+
++  (defun dr-macsio-well-cell-sprite (thing link)
++    "Sprite for a well cell holding THING (a sprite ID or nil) with LINK code.
++Pills use the variant that points toward their linked half; anything else
++is drawn as stored."
++    (cond
++     ((null thing) dr-macsio-sprite-ids--blank)
++     ((and (<= dr-macsio-sprite-ids--pill-min thing dr-macsio-sprite-ids--pill-max)
++  	 (/= link 0))
++      (dr-macsio-directional-pill-sprite
++       (dr-macsio-sprite-color thing)
++       (nth (1- link) dr-macsio-connection-directions)))
++     (t thing)))
++
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-plot-well
+
+
+Pill connections are now tracked and used for rendering in `dr-macsio.org`. I haven't loaded or run it.
+
+- **State:** `dr-macsio-connections-in-well` is a `defvar-local` vector indexed like `dr-macsio-things-in-well`, with 0 = none, 1 = right, 2 = up, 3 = left, 4 = down. `dr-macsio-make-empty-connections` builds it, and `dr-macsio-start-game` initializes it.
+- **Recording:** `dr-macsio-stick-piece` stores a link code for each half, pointing at the other half. The head's code is `1 + rot` and the tail's is the opposite direction. `dr-macsio-things-in-well` still stores plain pill sprites, so color and link stay separate.
+- **Clearing:** `dr-macsio-clear-matches` resets a cleared cell's link to 0.
+- **Rendering:** `dr-macsio-plot-well` now calls the new `dr-macsio-well-cell-sprite` with a cell's thing and link. A pill with a link gets the directional sprite for its color and link direction. An unlinked pill gets the plain sprite, and viruses are drawn as stored.
+
+I went a bit beyond your wording on clearing. When a cell is cleared, I also set its partner's link to 0. Otherwise the surviving half would keep drawing a half-pill pointing at an empty cell. Remove the `unless` block at the end of `dr-macsio-clear-matches` if you'd rather do that elsewhere. The partner-unlinking relies on the two helper constants `dr-macsio-connection-directions` and `dr-macsio-connection-offsets`, which also live next to the new variable.
+
+Excellent.
+
+The next part is interesting: the pills, when separated from support, should fall. We'll do this in a couple steps.
+
+First, a new defvar-local for dr-macsio-game-state. This tracks a state machine that can switch between a couple states: 'playing and 'settling. The game starts in 'playing. We'll use 'settling to lock out user control and cause pills to fall.
+
+We should also add a defvar-local dr-macsio-settle-timer to time animation for settling. And a configuration defconst dr-macsio-settle-delay of 10, the number of ticks between passes of the settle run.
+
+Second: when a stick results in clearing one or more cells, transition from state 'playing to state 'settling.
+
+Third: When we transition to 'settling
+
+- switch keymap from dr-macsio-mode-map to dr-macsio-null-map
+- when in 'settling, in dr-macsio-update, instead of calling dr-macsio-update-piece, call dr-macsio-settle-well. This is a stub function for now.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -261,8 +261,16 @@
+   (defvar-local dr-macsio-piece-color '(0 . 1))
+   (defvar-local dr-macsio-frames-per-drop 20)
+   (defvar-local dr-macsio-remaining-drop-frames 0)
+   (defvar-local dr-macsio-inputs nil)
++  (defvar-local dr-macsio-game-state 'playing
++    "Current state of the game: `playing' or `settling'.
++While `settling', the player has no control and loose pills fall.")
++  (defvar-local dr-macsio-settle-timer 0
++    "Ticks remaining until the next settle pass.")
++
++  (defconst dr-macsio-settle-delay 10
++    "Number of ticks between passes of the settle run.")
+   (defvar-local dr-macsio-things-in-well nil
+     "Contents of each cell of the well, as a flat vector of
+ `dr-macsio-well-width' x `dr-macsio-well-height' entries, indexed by
+ (+ (* y dr-macsio-well-width) x) with x, y relative to the well interior.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -312,8 +312,10 @@
+   	(setq dr-macsio-piece-y 0)
+   	(setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+   	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
+   	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
++  	(setq dr-macsio-game-state 'playing)
++  	(setq dr-macsio-settle-timer 0)
+   	;; TODO clear remaining game state
+   	(use-local-map dr-macsio-mode-map)
+   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -381,10 +381,12 @@
+   (defun dr-macsio-update (buffer)
+     "Tick update loop."
+     (with-current-buffer buffer
+       (dr-macsio-plot-well)
+-      (dr-macsio-plot-piece)
+-      (dr-macsio-update-piece)))
++      (if (eq dr-macsio-game-state 'settling)
++          (dr-macsio-settle-well)
++        (dr-macsio-plot-piece)
++        (dr-macsio-update-piece))))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-update
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -639,12 +639,28 @@
+   		(dr-macsio-pill-sprite-for-color color))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index x y)
+   		link))))
+-      (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+-  				     cells))
+-      (dr-macsio-drop-new-piece)))
++      (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
++  					 cells))
++  	;; Something cleared, so loose pills may need to fall. The next
++  	;; piece is dropped once settling finishes.
++  	(dr-macsio-start-settling)
++        (dr-macsio-drop-new-piece))))
+
++  (defun dr-macsio-start-settling ()
++    "Switch from `playing' to `settling' and lock out player control."
++    (setq dr-macsio-game-state 'settling)
++    (setq dr-macsio-settle-timer dr-macsio-settle-delay)
++    (setq dr-macsio-inputs nil)
++    (use-local-map dr-macsio-null-map))
++
++  (defun dr-macsio-settle-well ()
++    "Run one tick of settling: make unsupported pills fall."
++    ;; TODO: stub. Count down `dr-macsio-settle-timer', drop loose pills one
++    ;; row per pass, and return to `playing' once nothing moves.
++    nil)
++
+   (defun dr-macsio-sprite-color (sprite)
+     "Color index (0=red, 1=yellow, 2=blue) of SPRITE, or nil if it has none."
+     (cond
+      ((null sprite) nil)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -714,9 +714,11 @@
+   	;; The other half of this pill (if any) is no longer linked to anything.
+   	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index partner-x partner-y)
+-  		0))))))
++  		0))))
++      ;; Non-nil if anything was cleared.
++      (and to-clear t)))
+
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     ;; TODO: check for game over
+
+
+✱ Grep "defun dr-macsio-clear-matches" in dr-macsio.org (1 matches) ▸
+→ Read dr-macsio.org [offset=695, limit=30] ▸
+The state machine and the clear-to-settling transition are in `dr-macsio.org`. I haven't loaded or run it.
+
+- **State:** `dr-macsio-game-state` starts as `'playing`, and `dr-macsio-settle-timer` and `dr-macsio-settle-delay` (10) are added next to the other game state. `dr-macsio-start-game` resets the state to `'playing` and the timer to 0.
+- **Transition:** `dr-macsio-clear-matches` now returns non-nil when it cleared anything. In that case `dr-macsio-stick-piece` calls the new `dr-macsio-start-settling` instead of dropping a new piece. That function sets the state to `'settling`, sets the timer to the settle delay, and empties the input queue. It also switches the keymap to `dr-macsio-null-map`.
+- **Update loop:** while settling, `dr-macsio-update` plots the well and calls `dr-macsio-settle-well`. It skips `dr-macsio-plot-piece` and `dr-macsio-update-piece`.
+- **Stub:** `dr-macsio-settle-well` does nothing yet. Its TODO says it should count down the timer, drop loose pills, and return to `'playing`.
+
+Three things to know while the stub is empty:
+
+- **Locked game:** any game where a pill clears cells will stay in `'settling` until the stub returns to `'playing`. `n` and `q` still work from the null map, so you can restart.
+- **No new piece after a clear:** the next piece spawns when settling ends, not at the moment of the clear. I skipped plotting the current piece during settling so the landed pill doesn't draw a ghost over the cleared cells. When you build the exit from settling, it should call `dr-macsio-drop-new-piece` and switch the keymap back to `dr-macsio-mode-map`.
+- **Timer start:** I started the settle timer at `dr-macsio-settle-delay`, as a countdown like `dr-macsio-remaining-drop-frames`. Change it to 0 if you'd prefer it to count up.
+
+Looks good. Here is the settling algorithm for dr-macsio-settle-well.
+
+As noted in the comments, like the update-piece function, we want to decf the settle timer until it reaches 0.
+
+Once it reaches 0, we want to run a pass over the well for any unconnected pieces with no piece (or well bottom) beneath them. For each such piece, increase its y coordinate by 1 (push it down the well). Then check every moved piece to see if it triggers a clear; clears can happen during settling.
+
+If no pieces were moved during a settle, we have completed settling - switch back to 'playing state and generate a new piece at the top of the well as per normal behavior.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -655,12 +655,51 @@
+     (use-local-map dr-macsio-null-map))
+
+   (defun dr-macsio-settle-well ()
+     "Run one tick of settling: make unsupported pills fall."
+-    ;; TODO: stub. Count down `dr-macsio-settle-timer', drop loose pills one
+-    ;; row per pass, and return to `playing' once nothing moves.
+-    nil)
++    (decf dr-macsio-settle-timer)
++    (unless (> dr-macsio-settle-timer 0)
++      (setq dr-macsio-settle-timer dr-macsio-settle-delay)
++      (let ((moved (dr-macsio-settle-pass)))
++        (if moved
++  	  ;; Falling pills may have completed a match.
++  	  (dr-macsio-clear-matches moved)
++  	(dr-macsio-finish-settling)))))
+
++  (defun dr-macsio-loose-pill-p (x y)
++    "Non-nil if buffer cell X, Y holds an unlinked pill with nothing below it."
++    (let* ((index (dr-macsio-well-index x y))
++  	 (thing (aref dr-macsio-things-in-well index)))
++      (and thing
++  	 (<= dr-macsio-sprite-ids--pill-min thing dr-macsio-sprite-ids--pill-max)
++  	 (= (aref dr-macsio-connections-in-well index) 0)
++  	 (< (1+ y) dr-macsio-well-height)
++  	 (null (aref dr-macsio-things-in-well (dr-macsio-well-index x (1+ y)))))))
++
++  (defun dr-macsio-settle-pass ()
++    "Move every loose pill down one row. Return the list of new (X . Y) cells."
++    ;; Find everything that falls before moving anything, so each pill
++    ;; falls at most one row per pass.
++    (let ((loose nil)
++  	(moved nil))
++      (dotimes (y dr-macsio-well-height)
++        (dotimes (x dr-macsio-well-width)
++  	(when (dr-macsio-loose-pill-p (1+ x) y)
++  	  (push (cons (1+ x) y) loose))))
++      (dolist (cell loose)
++        (let ((from (dr-macsio-well-index (car cell) (cdr cell)))
++  	    (to (dr-macsio-well-index (car cell) (1+ (cdr cell)))))
++  	(aset dr-macsio-things-in-well to (aref dr-macsio-things-in-well from))
++  	(aset dr-macsio-things-in-well from nil)
++  	(push (cons (car cell) (1+ (cdr cell))) moved)))
++      moved))
++
++  (defun dr-macsio-finish-settling ()
++    "Return to `playing' with a new piece at the top of the well."
++    (setq dr-macsio-game-state 'playing)
++    (use-local-map dr-macsio-mode-map)
++    (dr-macsio-drop-new-piece))
++
+   (defun dr-macsio-sprite-color (sprite)
+     "Color index (0=red, 1=yellow, 2=blue) of SPRITE, or nil if it has none."
+     (cond
+      ((null sprite) nil)
+
+
+I implemented `dr-macsio-settle-well` in `dr-macsio.org`. I haven't loaded or run it.
+
+- **Timer:** each tick it decrements `dr-macsio-settle-timer`. At 0 it resets the timer to `dr-macsio-settle-delay` and runs a settle pass.
+- **`dr-macsio-settle-pass`:** it collects every loose pill first, then moves them all down one row. Each pill falls at most one row per pass. A pill sitting on another loose pill starts falling on the next pass. It returns the cells the pills moved to.
+- **`dr-macsio-loose-pill-p`:** a cell counts as loose if it holds a pill with link 0 and the cell below it is empty and inside the well. Viruses never fall.
+- **Clearing:** if anything moved, `dr-macsio-clear-matches` runs on the moved cells, so falls can trigger further clears. The next pass then picks up whatever those clears left loose.
+- **Finish:** if nothing moved, `dr-macsio-finish-settling` sets the state back to `'playing`. It also restores `dr-macsio-mode-map` and calls `dr-macsio-drop-new-piece`.
+
+I followed your spec literally, so only unlinked pills fall. A pill that is still linked to its other half never falls, even if nothing is under either half. That includes a horizontal pill after the cells below it are cleared, and a vertical pill after the cell under its lower half is cleared. In the original game those fall as a unit. I can add that next: a horizontal pair falls when both cells are unsupported, and a vertical pair falls when the lower cell is unsupported.
+
+Good catch. Correction to algorithm: vertical pills should try to fall as well, and horizontal pills with nothing underneath both of their pieces.
+
+I also didn't mention it explicitly, but when a pill's position is updated, the link state should follow it.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -664,35 +664,62 @@
+   	  ;; Falling pills may have completed a match.
+   	  (dr-macsio-clear-matches moved)
+   	(dr-macsio-finish-settling)))))
+
+-  (defun dr-macsio-loose-pill-p (x y)
+-    "Non-nil if buffer cell X, Y holds an unlinked pill with nothing below it."
++  (defun dr-macsio-well-cell-empty-p (x y)
++    "Non-nil if buffer cell X, Y is inside the well and holds nothing."
++    (and (< y dr-macsio-well-height)
++         (null (aref dr-macsio-things-in-well (dr-macsio-well-index x y)))))
++
++  (defun dr-macsio-falling-cells (x y)
++    "Cells (X . Y) of the pill anchored at buffer cell X, Y if it should fall.
++Each pill has one anchor cell: a single pill is its own anchor, a horizontal
++pill is anchored at its left half, and a vertical pill at its lower half.
++Return nil if X, Y is not an anchor or the pill is supported."
+     (let* ((index (dr-macsio-well-index x y))
+-  	 (thing (aref dr-macsio-things-in-well index)))
+-      (and thing
+-  	 (<= dr-macsio-sprite-ids--pill-min thing dr-macsio-sprite-ids--pill-max)
+-  	 (= (aref dr-macsio-connections-in-well index) 0)
+-  	 (< (1+ y) dr-macsio-well-height)
+-  	 (null (aref dr-macsio-things-in-well (dr-macsio-well-index x (1+ y)))))))
++  	 (thing (aref dr-macsio-things-in-well index))
++  	 (link (aref dr-macsio-connections-in-well index)))
++      (when (and thing
++  	       (<= dr-macsio-sprite-ids--pill-min thing
++  		   dr-macsio-sprite-ids--pill-max))
++        (cond
++         ;; Single pill.
++         ((= link 0)
++  	(when (dr-macsio-well-cell-empty-p x (1+ y))
++  	  `((,x . ,y))))
++         ;; Horizontal pill, anchored at its left half (linked right).
++         ((= link 1)
++  	(when (and (dr-macsio-well-cell-empty-p x (1+ y))
++  		   (dr-macsio-well-cell-empty-p (1+ x) (1+ y)))
++  	  `((,x . ,y) (,(1+ x) . ,y))))
++         ;; Vertical pill, anchored at its lower half (linked up).
++         ((= link 2)
++  	(when (dr-macsio-well-cell-empty-p x (1+ y))
++  	  `((,x . ,y) (,x . ,(1- y)))))))))
+
++  (defun dr-macsio-move-cell-down (cell)
++    "Move the contents and link of CELL, an (X . Y) pair, down one row."
++    (let ((from (dr-macsio-well-index (car cell) (cdr cell)))
++  	(to (dr-macsio-well-index (car cell) (1+ (cdr cell)))))
++      (aset dr-macsio-things-in-well to (aref dr-macsio-things-in-well from))
++      (aset dr-macsio-connections-in-well to (aref dr-macsio-connections-in-well from))
++      (aset dr-macsio-things-in-well from nil)
++      (aset dr-macsio-connections-in-well from 0)))
++
+   (defun dr-macsio-settle-pass ()
+-    "Move every loose pill down one row. Return the list of new (X . Y) cells."
++    "Move every unsupported pill down one row. Return the new (X . Y) cells."
+     ;; Find everything that falls before moving anything, so each pill
+     ;; falls at most one row per pass.
+-    (let ((loose nil)
+-  	(moved nil))
++    (let ((falling nil))
+       (dotimes (y dr-macsio-well-height)
+         (dotimes (x dr-macsio-well-width)
+-  	(when (dr-macsio-loose-pill-p (1+ x) y)
+-  	  (push (cons (1+ x) y) loose))))
+-      (dolist (cell loose)
+-        (let ((from (dr-macsio-well-index (car cell) (cdr cell)))
+-  	    (to (dr-macsio-well-index (car cell) (1+ (cdr cell)))))
+-  	(aset dr-macsio-things-in-well to (aref dr-macsio-things-in-well from))
+-  	(aset dr-macsio-things-in-well from nil)
+-  	(push (cons (car cell) (1+ (cdr cell))) moved)))
+-      moved))
++  	(setq falling (append (dr-macsio-falling-cells (1+ x) y) falling))))
++      ;; Move the lowest cells first so a vertical pill's upper half moves
++      ;; into the cell its lower half just left.
++      (setq falling (sort falling (lambda (a b) (> (cdr a) (cdr b)))))
++      (dolist (cell falling)
++        (dr-macsio-move-cell-down cell))
++      (mapcar (lambda (cell) (cons (car cell) (1+ (cdr cell)))) falling)))
+
+   (defun dr-macsio-finish-settling ()
+     "Return to `playing' with a new piece at the top of the well."
+     (setq dr-macsio-game-state 'playing)
+
+
+Falling now handles whole pills, and links move with their cells. The change is in `dr-macsio.org`. I haven't loaded or run it.
+
+- **Anchor cells:** `dr-macsio-falling-cells` returns the cells that should fall for the pill anchored at a given cell, or `nil` if that cell isn't an anchor or the pill is supported. Each pill has one anchor, so it's only counted once.
+  - A single pill is its own anchor and falls if the cell below is empty.
+  - A horizontal pill is anchored at its left half (link 1). It falls only if the cells below both halves are empty.
+  - A vertical pill is anchored at its lower half (link 2). It falls if the cell below that half is empty.
+- **Links follow:** `dr-macsio-move-cell-down` copies both the thing and its link to the cell below, then empties the old cell and resets its link to 0. Because every cell of a pill moves, the pair's link codes stay consistent.
+- **Move order:** `dr-macsio-settle-pass` still decides what falls from a snapshot, so each pill falls at most one row per pass. It then moves cells lowest-first, so a vertical pill's upper half moves into the cell its lower half just left.
+- **Removed:** `dr-macsio-loose-pill-p` is gone. `dr-macsio-settle-pass` returns the new positions of all moved cells, which `dr-macsio-settle-well` still checks for clears.
+
+The "horizontal pair needs both cells empty below" rule means two halves resting on different supports stay put. A pair with one half over a hole and the other on a piece doesn't fall, as in the original game.
+
+One small tweak: let's adjust the settling algorithm so that instead of scanning from the top down (low y to high y), it scans from the bottom up (high y to low y). That should more cleanly drop all the pieces in one tick of animation.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -706,20 +706,20 @@
+       (aset dr-macsio-connections-in-well from 0)))
+
+   (defun dr-macsio-settle-pass ()
+     "Move every unsupported pill down one row. Return the new (X . Y) cells."
+-    ;; Find everything that falls before moving anything, so each pill
+-    ;; falls at most one row per pass.
+-    (let ((falling nil))
+-      (dotimes (y dr-macsio-well-height)
++    ;; Scan from the bottom up and move pills as we find them. Pills below
++    ;; have already vacated their cells, so a whole stack drops together,
++    ;; and a pill that has moved is never revisited this pass.
++    (let ((moved nil))
++      (dolist (y (number-sequence (1- dr-macsio-well-height) 0 -1))
+         (dotimes (x dr-macsio-well-width)
+-  	(setq falling (append (dr-macsio-falling-cells (1+ x) y) falling))))
+-      ;; Move the lowest cells first so a vertical pill's upper half moves
+-      ;; into the cell its lower half just left.
+-      (setq falling (sort falling (lambda (a b) (> (cdr a) (cdr b)))))
+-      (dolist (cell falling)
+-        (dr-macsio-move-cell-down cell))
+-      (mapcar (lambda (cell) (cons (car cell) (1+ (cdr cell)))) falling)))
++  	;; A vertical pill lists its lower half first, so its upper half
++  	;; moves into the cell the lower half just left.
++  	(dolist (cell (dr-macsio-falling-cells (1+ x) y))
++  	  (dr-macsio-move-cell-down cell)
++  	  (push (cons (car cell) (1+ (cdr cell))) moved))))
++      moved))
+
+   (defun dr-macsio-finish-settling ()
+     "Return to `playing' with a new piece at the top of the well."
+     (setq dr-macsio-game-state 'playing)
+
+
+`dr-macsio-settle-pass` in `dr-macsio.org` now scans from the bottom row up. I haven't loaded or run it.
+
+- **Immediate moves:** each pill moves as soon as it's found, instead of being collected and moved afterwards. The pills below it have already left their cells, so a pill resting on a falling pill falls in the same pass. A whole stack drops together by one row per pass.
+- **No revisiting:** a moved pill lands in a row the scan has already passed, so it can't fall twice in one pass. A vertical pill's upper half lands in the current row with a link that says it isn't an anchor, so it isn't counted again.
+- **Order:** the sort I added earlier is gone, because the bottom-up scan already puts lower cells first. `dr-macsio-falling-cells` lists a vertical pill's lower half before its upper half, so the upper half moves into the cell the lower one just left.
+
+`dr-macsio-settle-pass` still returns the new positions of everything that moved, so the clear check in `dr-macsio-settle-well` is unchanged.
+
+Good. Let's start adding viruses.
+
+Add a defcustom dr-macsio-virus-count, which is the number of viruses to create. And then for setup let's add a function dr-macsio-put-viruses-in-well which will create viruses.
+
+To start, our rule for creating viruses is that we only add them to the bottom layer of the well.
+
+A virus is a cell with a color and is rendered using the correct color-variant virus sprite.
+
+We'll need to update the clearing logic so viruses can be cleared. Viruses *never* fall, but they do stop falling pills. Since they do not connect to anything, their connection state in the dr-macsio-connections-in-well local var is always 0.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -211,10 +211,11 @@
+       (((glyph color-x) ,(nth color dr-macsio-x-colors))
+        (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+   (defun dr-macsio-sprite-options-for-virus (color)
+-    "Display options for a pill. COLOR is 0=red, 1-yellow, 2=blue."
+-    `(((glyph-colorize)
++    "Display options for a virus. COLOR is 0=red, 1-yellow, 2=blue."
++    `(((glyph ,(dr-macsio-colored-glyph dr-macsio-virus-xbm
++  				      (nth color dr-macsio-x-colors)))
+        (t ?*))
+       ((color-x color-x)
+        (mono-x mono-x)
+        (color-tty color-tty))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -23,8 +23,12 @@
+   (defconst dr-macsio-pill-xbm
+   (expand-file-name "pill.xbm" dr-macsio-dir)
+   "Path to the 16x16 pill XBM sprite.")
+
++  (defconst dr-macsio-virus-xbm
++    (expand-file-name "virus.xbm" dr-macsio-dir)
++    "Path to the 16x16 virus XBM sprite.")
++
+   (defconst dr-macsio-pill-up-xbm
+     (expand-file-name "pill_up.xbm" dr-macsio-dir)
+     "Path to the 16x16 XBM sprite for a pill half with its partner above.")
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -64,8 +64,14 @@
+
+   (defcustom dr-macsio-well-height 16
+     "Height of playing area."
+     :type 'natnum)
++
++  (defcustom dr-macsio-virus-count 4
++    "Number of viruses to put in the well at the start of a game.
++Viruses currently only go in the bottom row, so at most
++`dr-macsio-well-width' are created."
++    :type 'natnum)
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-well-height
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -323,8 +323,9 @@
+   	(setq dr-macsio-piece-y 0)
+   	(setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+   	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
+   	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
++  	(dr-macsio-put-viruses-in-well)
+   	(setq dr-macsio-game-state 'playing)
+   	(setq dr-macsio-settle-timer 0)
+   	;; TODO clear remaining game state
+   	(use-local-map dr-macsio-mode-map)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -343,8 +343,28 @@
+       (gamegrid-set-cell 0 y dr-macsio-sprite-ids--wall)
+       (gamegrid-set-cell (1+ dr-macsio-well-width) y dr-macsio-sprite-ids--wall))
+     (dotimes (x (+ 2 dr-macsio-well-width))
+       (gamegrid-set-cell x dr-macsio-well-height dr-macsio-sprite-ids--wall)))
++
++  (defun dr-macsio-put-viruses-in-well ()
++    "Put `dr-macsio-virus-count' viruses in random cells of the bottom row.
++Each virus gets a random color, avoiding colors that would complete a run
++of 4 and clear immediately."
++    (let ((y (1- dr-macsio-well-height))
++  	(columns (number-sequence 1 dr-macsio-well-width)))
++      (dotimes (_ (min dr-macsio-virus-count dr-macsio-well-width))
++        (let* ((x (nth (random (length columns)) columns))
++  	     (start (random 3))
++  	     (index (dr-macsio-well-index x y)))
++  	(setq columns (delq x columns))
++  	(catch 'placed
++  	  (dotimes (i 3)
++  	    (aset dr-macsio-things-in-well index
++  		  (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
++  	    ;; Viruses never connect to anything.
++  	    (aset dr-macsio-connections-in-well index 0)
++  	    (when (< (length (dr-macsio-run-through x y 1 0)) 4)
++  	      (throw 'placed t))))))))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-init-buffer
+
+
+Viruses are in `dr-macsio.org`. I haven't loaded or run it, so none of this is tested.
+
+**What's new**
+- **`dr-macsio-virus-count`:** a `defcustom` that defaults to 4.
+- **`dr-macsio-put-viruses-in-well`:** `dr-macsio-start-game` calls it after the well vectors are set up. It picks distinct random columns in the bottom row, which is y = `dr-macsio-well-height` − 1. Each virus gets a random color, stored as the matching virus sprite ID in `dr-macsio-things-in-well`. Its link in `dr-macsio-connections-in-well` is 0.
+- **Count limit:** the count is capped at `dr-macsio-well-width`, since there's only one row to fill.
+- **Run avoidance:** it won't place a color that would make a run of 4 or more, so the game never starts with a ready-made clear. Only the bottom row can form such a run.
+
+**Clearing and falling needed no changes**
+- `dr-macsio-sprite-color` already maps virus sprites to the same color indices as pills. Viruses therefore count toward runs and clear like pills.
+- `dr-macsio-falling-cells` only considers pill sprites, so viruses never fall.
+- Falling pills stop on viruses because they are non-empty cells. `dr-macsio-cell-blocked-p` and `dr-macsio-well-cell-empty-p` both treat them as occupied.
+
+**Unrequested sprite change**
+The existing `dr-macsio-sprite-options-for-virus` had a malformed first clause, `(glyph-colorize)`. I changed it to use `virus.xbm` the way pills use their sprites. It goes through a new `dr-macsio-virus-xbm` constant and `dr-macsio-colored-glyph`. I haven't confirmed `virus.xbm` renders correctly at the scaled size. The `?*` character remains as the TTY fallback.
+
+I didn't add a win condition, so clearing every virus does nothing special yet.
+
+Question: do you know if your training data included source code for implementations of Dr. Mario? I ask because you make suggestions for correcting the game logic that imply you have information about the standard rules of games like this.
+
+I don't know. I can't inspect or list what was in my training data, so I can't say whether it included Dr. Mario implementations. It likely included public code for Dr. Mario clones and other falling-block puzzle games, plus wikis, forum posts and strategy guides that describe the rules. But I can't point to a specific source, and I'd be guessing if I named one.
+
+What I can say is how the suggestions came about:
+
+- **Where they came from:** it's general knowledge of how the game behaves. Examples are that a half left behind by a clear falls on its own, that viruses don't fall, and that a horizontal pill needs support under both halves to stay up. It's the sort of knowledge you'd get from descriptions and gameplay accounts, and it isn't necessarily from reading an implementation.
+- **How reliable they are:** that knowledge can be wrong or fuzzy. I didn't check any of it against a rules reference or the original game during this session. When I wrote "as in the original game," that came from memory. Details such as exact fall timing, combo rules and virus placement are where I'd be least sure.
+- **Why it matters here:** this is your game, so your spec should win wherever it differs from what I remember. When I suggested something beyond what you asked for, like unlinking the surviving half after a clear or making whole pills fall, I flagged it so you could decide. That's the right way to treat my claims about the original: as suggestions to confirm, not as authoritative.
+
+If you need the original's behavior to be exact, check it against a rules reference or play footage rather than relying on me.
+
+Let's add game ending conditions.
+
+To start, we can create a new state, 'gameover. In that state, the gamegrid timer is killed and the null keymap is active. We should display the text GAME OVER at row 5, three columns to the right of the edge of the well. Restarting the game via the 'n' key transitions back to the 'playing state.
+
+For game over conditions, let's start with attempting to create a pill when either of the two initial positions of a pill are already occupied.
+
+✱ Grep "defun dr-macsio-drop-new-piece|defun dr-macsio-start-game|defun dr-macsio-update " in dr-macsio.org (3 matches) ▸
+→ Read dr-macsio.org [offset=313, limit=25] ▸
+→ Read dr-macsio.org [offset=411, limit=12] ▸
+→ Read dr-macsio.org [offset=818, limit=14] ▸
+✱ Grep "dr-macsio-end-game|dr-macsio-pause-game|\(t '\(nil nil nil\)\)" in dr-macsio.org (3 matches) ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -318,18 +318,16 @@
+   	(unless (string= (buffer-name (current-buffer)) dr-macsio-game-buffer-name)
+   	  (error (concat "To start a new game, switch to the " dr-macsio-game-buffer-name "buffer.")))
+   	(gamegrid-kill-timer)
+   	(dr-macsio-init-buffer)
+-  	(setq dr-macsio-piece-x 4)
+-  	(setq dr-macsio-piece-y 0)
+-  	(setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)
+   	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
+   	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
+   	(dr-macsio-put-viruses-in-well)
++  	(setq dr-macsio-inputs nil)
+   	(setq dr-macsio-game-state 'playing)
+   	(setq dr-macsio-settle-timer 0)
+-  	;; TODO clear remaining game state
+   	(use-local-map dr-macsio-mode-map)
++  	(dr-macsio-drop-new-piece)
+   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+   (defun dr-macsio-init-buffer ()
+     "Initialize the game state in the buffer."
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -816,16 +816,36 @@
+       (and to-clear t)))
+
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+-    ;; TODO: check for game over
+-    (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
+     (setq dr-macsio-piece-x 4)
+     (setq dr-macsio-piece-y 0)
+     (setq dr-macsio-piece-rot 0)
+-    (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop))
++    ;; The game is over if either starting cell is already occupied.
++    (if (dr-macsio-piece-blocked-p dr-macsio-piece-x
++  				 dr-macsio-piece-y
++  				 dr-macsio-piece-rot)
++        (dr-macsio-game-over)
++      (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
++      (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)))
+
++  (defun dr-macsio-game-over ()
++    "End the game: stop the timer, lock out the player, and say so."
++    (setq dr-macsio-game-state 'gameover)
++    (gamegrid-kill-timer)
++    (use-local-map dr-macsio-null-map)
++    (dr-macsio-draw-text "GAME OVER"
++  		       (+ dr-macsio-well-width 4)
++  		       5))
+
++  (defun dr-macsio-draw-text (text x y)
++    "Draw TEXT in the grid starting at cell X, Y."
++    (dotimes (i (length text))
++      (let ((char (aref text i)))
++        (gamegrid-set-cell (+ x i) y
++  			 (if (= char ?\s) dr-macsio-sprite-ids--blank char)))))
++
++
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-drop-new-piece
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -411,12 +411,14 @@
+   (defun dr-macsio-update (buffer)
+     "Tick update loop."
+     (with-current-buffer buffer
+       (dr-macsio-plot-well)
+-      (if (eq dr-macsio-game-state 'settling)
+-          (dr-macsio-settle-well)
++      (cond
++       ((eq dr-macsio-game-state 'settling)
++        (dr-macsio-settle-well))
++       ((eq dr-macsio-game-state 'playing)
+         (dr-macsio-plot-piece)
+-        (dr-macsio-update-piece))))
++        (dr-macsio-update-piece)))))
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-update
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -257,8 +257,10 @@
+   		   (dr-macsio-sprite-options-for-pill
+   		    (- c dr-macsio-sprite-ids--pill-right-min) dr-macsio-pill-right-xbm))
+   		  ((and (>= c dr-macsio-sprite-ids--virus-min) (<= c dr-macsio-sprite-ids--virus-max))
+   		   (dr-macsio-sprite-options-for-virus (- c dr-macsio-sprite-ids--virus-min)))
++  		  ((<= ?A c ?Z)
++  		   (dr-macsio-sprite-options-for-text c))
+   		  (t '(nil nil nil)))))
+       vec))
+ #+END_SRC
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -232,8 +232,19 @@
+       (((glyph color-x) ,(nth color dr-macsio-x-colors))
+        (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+
++  (defun dr-macsio-sprite-options-for-text (char)
++    "Display options for drawing the capital letter CHAR in white.
++Letters use their character code as their sprite ID."
++    `(((glyph colorize)
++       (t ,char))
++      ((color-x color-x)
++       (mono-x mono-x)
++       (color-tty color-tty))
++      (((glyph color-x) [1 1 1])
++       (color-tty "white"))))
++
+   (defun dr-macsio-display-options ()
+     "Configure how the grid is displayed."
+     (let ((vec (make-vector 256 nil)))
+       (dotimes (c 256)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -289,10 +289,11 @@
+   (defvar-local dr-macsio-frames-per-drop 20)
+   (defvar-local dr-macsio-remaining-drop-frames 0)
+   (defvar-local dr-macsio-inputs nil)
+   (defvar-local dr-macsio-game-state 'playing
+-    "Current state of the game: `playing' or `settling'.
+-While `settling', the player has no control and loose pills fall.")
++    "Current state of the game: `playing', `settling' or `gameover'.
++While `settling', the player has no control and loose pills fall.
++In `gameover' the timer is stopped until a new game starts.")
+   (defvar-local dr-macsio-settle-timer 0
+     "Ticks remaining until the next settle pass.")
+   (defvar-local dr-macsio-things-in-well nil
+     "Contents of each cell of the well, as a flat vector of
+
+
+Game over is in `dr-macsio.org`. I haven't loaded or run it, so the text rendering in particular is untested.
+
+**Game over condition**
+- `dr-macsio-drop-new-piece` now sets the starting position (x 4, y 0, rotation 0) and checks it with `dr-macsio-piece-blocked-p`. If either starting cell is occupied, it calls `dr-macsio-game-over` and doesn't spawn a piece.
+- The check runs whichever way a piece gets dropped: normal landing, a drop to the bottom, or the end of settling.
+
+**`dr-macsio-game-over`**
+- It sets `dr-macsio-game-state` to `'gameover`, calls `gamegrid-kill-timer`, and activates `dr-macsio-null-map`.
+- It then draws `GAME OVER` with the new `dr-macsio-draw-text` at row 5, starting at x = `dr-macsio-well-width` + 4. That is three columns right of the well's right wall.
+
+**Text rendering:** gamegrid cells only draw sprites, so each capital letter uses its character code as its sprite ID. I added `dr-macsio-sprite-options-for-text` (white, same style as the wall) and a clause for `?A` to `?Z` in `dr-macsio-display-options`. Spaces use the blank sprite.
+
+**Restart:** `n` in the null map already runs `dr-macsio-start-game`, which re-initializes the grid, which clears the text. I changed it in a few ways:
+- It now sets state to `'playing`, clears queued inputs, and calls `dr-macsio-drop-new-piece` instead of setting the piece position by hand. Before, the rotation and colors carried over between games.
+- That also means the first piece gets random colors.
+- I removed the "TODO clear remaining game state" comment.
+
+`dr-macsio-update` now only runs the piece logic when the state is `'playing`, so nothing runs in `'gameover` even if a stray timer callback fires.
+
+`q` in the game keymap is still bound to `dr-macsio-end-game`, and `p` to `dr-macsio-pause-game`. Neither function exists yet.
+
+One issue: with sprite-options-for-text, the (glyph-colorize) for slot 1 creates just white wall textures.
+
+Let's try something - set that slot to nil, don't do special-case handling of rendering spaces as the blank glyph. I want to see if outputting text via that method works.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -232,13 +232,13 @@
+       (((glyph color-x) ,(nth color dr-macsio-x-colors))
+        (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+
+-  (defun dr-macsio-sprite-options-for-text (char)
+-    "Display options for drawing the capital letter CHAR in white.
+-Letters use their character code as their sprite ID."
+-    `(((glyph colorize)
+-       (t ,char))
++  (defun dr-macsio-sprite-options-for-text (_char)
++    "Display options for drawing the capital letter _CHAR in white.
++Letters use their character code as their sprite ID. The glyph slot is nil,
++so the character itself is what gets displayed."
++    `(nil
+       ((color-x color-x)
+        (mono-x mono-x)
+        (color-tty color-tty))
+       (((glyph color-x) [1 1 1])
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -855,11 +855,9 @@
+
+   (defun dr-macsio-draw-text (text x y)
+     "Draw TEXT in the grid starting at cell X, Y."
+     (dotimes (i (length text))
+-      (let ((char (aref text i)))
+-        (gamegrid-set-cell (+ x i) y
+-  			 (if (= char ?\s) dr-macsio-sprite-ids--blank char)))))
++      (gamegrid-set-cell (+ x i) y (aref text i))))
+
+
+ #+END_SRC
+
+
+
+I made both changes in `dr-macsio.org`. I haven't run them, so whether this approach renders text is what your experiment will show.
+
+- **`dr-macsio-sprite-options-for-text`:** the first slot is now `nil` instead of `((glyph colorize) (t ,char))`. The color slots after it are unchanged, so the white color settings are still there. The `char` argument is no longer used, so I renamed it `_char` to keep the byte-compiler quiet. The call in `dr-macsio-display-options` is unchanged.
+- **`dr-macsio-draw-text`:** it no longer special-cases spaces. It passes each character code straight to `gamegrid-set-cell`.
+
+The space in `GAME OVER` is character 32, and there's no display clause for it. It gets the default `(nil nil nil)` options, not the blank sprite, so it may look different from the empty cells around it. If it comes out wrong, say so and I'll add a clause for it.
+
+Testing shows that solution works.
+
+Okay, let's add another game over condition: keep a count of viruses in the well as a local variable. Clearing a virus decrements the counter. When the counter is 0 after clearing, transition to 'gameover state.
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -806,9 +806,10 @@
+
+   (defun dr-macsio-clear-matches (positions)
+     "Clear runs of 4+ same-colored cells passing through POSITIONS.
+ POSITIONS is a list of (X . Y) buffer cells that just changed."
+-    (let ((to-clear nil))
++    (let ((to-clear nil)
++  	(viruses-cleared 0))
+       (dolist (pos positions)
+         (dolist (dir '((1 . 0) (0 . 1)))
+   	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
+   					  (car dir) (cdr dir))))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -821,8 +821,16 @@
+   	     (offset (nth (aref dr-macsio-connections-in-well index)
+   			  dr-macsio-connection-offsets))
+   	     (partner-x (+ (car cell) (car offset)))
+   	     (partner-y (+ (cdr cell) (cdr offset))))
++  	;; A cell can be in `to-clear' twice (row and column), but is only
++  	;; non-empty the first time, so each virus is counted once.
++  	(let ((thing (aref dr-macsio-things-in-well index)))
++  	  (when (and thing
++  		     (<= dr-macsio-sprite-ids--virus-min thing
++  			 dr-macsio-sprite-ids--virus-max))
++  	    (decf dr-macsio-viruses-in-well)
++  	    (incf viruses-cleared)))
+   	(aset dr-macsio-things-in-well index nil)
+   	(aset dr-macsio-connections-in-well index 0)
+   	;; The other half of this pill (if any) is no longer linked to anything.
+   	(unless (equal offset '(0 . 0))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -836,8 +836,12 @@
+   	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index partner-x partner-y)
+   		0))))
++      ;; Clearing the last virus ends the game.
++      (when (and (> viruses-cleared 0)
++  	       (= dr-macsio-viruses-in-well 0))
++        (dr-macsio-game-over))
+       ;; Non-nil if anything was cleared.
+       (and to-clear t)))
+
+   (defun dr-macsio-drop-new-piece ()
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -688,10 +688,12 @@
+   		link))))
+       (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+   					 cells))
+   	;; Something cleared, so loose pills may need to fall. The next
+-  	;; piece is dropped once settling finishes.
+-  	(dr-macsio-start-settling)
++  	;; piece is dropped once settling finishes. (Unless the clear
++  	;; just ended the game.)
++  	(unless (eq dr-macsio-game-state 'gameover)
++  	  (dr-macsio-start-settling))
+         (dr-macsio-drop-new-piece))))
+
+   (defun dr-macsio-start-settling ()
+     "Switch from `playing' to `settling' and lock out player control."
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -292,8 +292,10 @@
+   (defvar-local dr-macsio-game-state 'playing
+     "Current state of the game: `playing', `settling' or `gameover'.
+ While `settling', the player has no control and loose pills fall.
+ In `gameover' the timer is stopped until a new game starts.")
++  (defvar-local dr-macsio-viruses-in-well 0
++    "Number of viruses still in the well.")
+   (defvar-local dr-macsio-settle-timer 0
+     "Ticks remaining until the next settle pass.")
+   (defvar-local dr-macsio-things-in-well nil
+     "Contents of each cell of the well, as a flat vector of
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -364,9 +364,10 @@
+ Each virus gets a random color, avoiding colors that would complete a run
+ of 4 and clear immediately."
+     (let ((y (1- dr-macsio-well-height))
+   	(columns (number-sequence 1 dr-macsio-well-width)))
+-      (dotimes (_ (min dr-macsio-virus-count dr-macsio-well-width))
++      (setq dr-macsio-viruses-in-well (min dr-macsio-virus-count dr-macsio-well-width))
++      (dotimes (_ dr-macsio-viruses-in-well)
+         (let* ((x (nth (random (length columns)) columns))
+   	     (start (random 3))
+   	     (index (dr-macsio-well-index x y)))
+   	(setq columns (delq x columns))
+
+
+Clearing the last virus now ends the game, in `dr-macsio.org`. I haven't loaded or run it.
+
+- **Counter:** `dr-macsio-viruses-in-well` is a new `defvar-local`. `dr-macsio-put-viruses-in-well` sets it to the number of viruses it creates, which is the capped count.
+- **Decrement:** `dr-macsio-clear-matches` subtracts one for each virus it clears. A cell can sit in the clear list twice, once for its row and once for its column. The count is taken just before the cell is emptied, so each virus is counted once.
+- **Game over:** after clearing, if at least one virus was cleared in that call and the counter is 0, it calls `dr-macsio-game-over`. That shows the same `GAME OVER` text as a loss. The "at least one virus cleared" check means a pill-only clear can't end a game that started with a virus count of 0.
+- **Interaction with settling:** a clear after a pill lands used to start settling unconditionally, which would have overwritten the `'gameover` state. `dr-macsio-stick-piece` now only starts settling if the game isn't already over. Clears during settling need no guard, because settling just stops once the timer is killed.
+
+The text is the same for winning and losing. If you want different messages, `dr-macsio-game-over` could take the text as an argument.
+
+We're going to add some clarifying animation. Let's add a new state, 'clearing.
+
+Add new sprites for red-starburst, yellow-starburst, and blue-starburst based on the new sprite XBM I've added.
+
+When a pill sticking results in clearing 1 or more pills or viruses, we will handle it as follows:
+
+1. Instead of blanking those entries, replace them with red, yellow, or blue starburst (matching the color of the sprite or virus).
+2. Transition to 'clearing state. Clearing lasts for defconst dr-macsio-clear-delay ticks. At the end of that interval, remove all the clearing entries from things-in-well (set them to empty cells) and transition to the 'settling state.
+3. The check for the game over condition for clearing enough viruses should happen here, at the transition from clearing to settling, instead of where it currently happens. That way, the user sees animation that the viruses cleared before the game is over.
+
+✱ Glob "*" in dr-macsio-sprites (7 matches) ▸
+✱ Grep "dr-macsio-clear-matches|dr-macsio-start-settling|sprite-ids--(blank|wall|virus)|dr-macsio-viruses-in-well" in dr-macsio.org (32 matches) ▸
+→ Read dr-macsio.org [offset=684, limit=50] ▸
+→ Read dr-macsio.org [offset=810, limit=50] ▸
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -826,17 +826,19 @@
+   	     (offset (nth (aref dr-macsio-connections-in-well index)
+   			  dr-macsio-connection-offsets))
+   	     (partner-x (+ (car cell) (car offset)))
+   	     (partner-y (+ (cdr cell) (cdr offset))))
+-  	;; A cell can be in `to-clear' twice (row and column), but is only
+-  	;; non-empty the first time, so each virus is counted once.
+-  	(let ((thing (aref dr-macsio-things-in-well index)))
+-  	  (when (and thing
+-  		     (<= dr-macsio-sprite-ids--virus-min thing
+-  			 dr-macsio-sprite-ids--virus-max))
+-  	    (decf dr-macsio-viruses-in-well)
+-  	    (incf viruses-cleared)))
+-  	(aset dr-macsio-things-in-well index nil)
++  	;; A cell can be in `to-clear' twice (row and column). The second
++  	;; time it is already a starburst, which has no color, so each
++  	;; virus is counted once.
++  	(let* ((thing (aref dr-macsio-things-in-well index))
++  	       (color (dr-macsio-sprite-color thing)))
++  	  (when color
++  	    (when (<= dr-macsio-sprite-ids--virus-min thing
++  		      dr-macsio-sprite-ids--virus-max)
++  	      (decf dr-macsio-viruses-in-well))
++  	    (aset dr-macsio-things-in-well index
++  		  (+ dr-macsio-sprite-ids--starburst-min color))))
+   	(aset dr-macsio-connections-in-well index 0)
+   	;; The other half of this pill (if any) is no longer linked to anything.
+   	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -843,12 +843,8 @@
+   	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index partner-x partner-y)
+   		0))))
+-      ;; Clearing the last virus ends the game.
+-      (when (and (> viruses-cleared 0)
+-  	       (= dr-macsio-viruses-in-well 0))
+-        (dr-macsio-game-over))
+       ;; Non-nil if anything was cleared.
+       (and to-clear t)))
+
+   (defun dr-macsio-drop-new-piece ()
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -809,12 +809,13 @@
+   		  cy (+ cy (* sign dy)))))))
+       cells))
+
+   (defun dr-macsio-clear-matches (positions)
+-    "Clear runs of 4+ same-colored cells passing through POSITIONS.
+-POSITIONS is a list of (X . Y) buffer cells that just changed."
+-    (let ((to-clear nil)
+-  	(viruses-cleared 0))
++    "Mark runs of 4+ same-colored cells passing through POSITIONS as cleared.
++POSITIONS is a list of (X . Y) buffer cells that just changed. Cleared cells
++become starbursts until `dr-macsio-finish-clearing' empties them. Return
++non-nil if anything was cleared."
++    (let ((to-clear nil))
+       (dolist (pos positions)
+         (dolist (dir '((1 . 0) (0 . 1)))
+   	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
+   					  (car dir) (cdr dir))))
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -690,15 +690,41 @@
+   		(dr-macsio-well-index x y)
+   		link))))
+       (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+   					 cells))
+-  	;; Something cleared, so loose pills may need to fall. The next
+-  	;; piece is dropped once settling finishes. (Unless the clear
+-  	;; just ended the game.)
+-  	(unless (eq dr-macsio-game-state 'gameover)
+-  	  (dr-macsio-start-settling))
++  	;; Something cleared: show the starbursts, then let loose pills
++  	;; fall. The next piece is dropped once settling finishes.
++  	(dr-macsio-start-clearing)
+         (dr-macsio-drop-new-piece))))
+
++  (defun dr-macsio-start-clearing ()
++    "Switch to `clearing' and lock out player control."
++    (setq dr-macsio-game-state 'clearing)
++    (setq dr-macsio-clear-timer dr-macsio-clear-delay)
++    (setq dr-macsio-inputs nil)
++    (use-local-map dr-macsio-null-map))
++
++  (defun dr-macsio-update-clearing ()
++    "Run one tick of clearing, finishing it when the delay is up."
++    (decf dr-macsio-clear-timer)
++    (unless (> dr-macsio-clear-timer 0)
++      (dr-macsio-finish-clearing)))
++
++  (defun dr-macsio-finish-clearing ()
++    "Empty the starburst cells, then end the game or start settling."
++    (dotimes (index (length dr-macsio-things-in-well))
++      (let ((thing (aref dr-macsio-things-in-well index)))
++        (when (and thing
++  		 (<= dr-macsio-sprite-ids--starburst-min thing
++  		     dr-macsio-sprite-ids--starburst-max))
++  	(aset dr-macsio-things-in-well index nil))))
++    ;; Checked here, not when the viruses are marked, so the player sees
++    ;; them clear first. (With no viruses to begin with there is no win.)
++    (if (and (> dr-macsio-virus-count 0)
++  	   (= dr-macsio-viruses-in-well 0))
++        (dr-macsio-game-over)
++      (dr-macsio-start-settling)))
++
+   (defun dr-macsio-start-settling ()
+     "Switch from `playing' to `settling' and lock out player control."
+     (setq dr-macsio-game-state 'settling)
+     (setq dr-macsio-settle-timer dr-macsio-settle-delay)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -738,9 +738,10 @@
+       (setq dr-macsio-settle-timer dr-macsio-settle-delay)
+       (let ((moved (dr-macsio-settle-pass)))
+         (if moved
+   	  ;; Falling pills may have completed a match.
+-  	  (dr-macsio-clear-matches moved)
++  	  (when (dr-macsio-clear-matches moved)
++  	    (dr-macsio-start-clearing))
+   	(dr-macsio-finish-settling)))))
+
+   (defun dr-macsio-well-cell-empty-p (x y)
+     "Non-nil if buffer cell X, Y is inside the well and holds nothing."
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -429,8 +429,10 @@
+     "Tick update loop."
+     (with-current-buffer buffer
+       (dr-macsio-plot-well)
+       (cond
++       ((eq dr-macsio-game-state 'clearing)
++        (dr-macsio-update-clearing))
+        ((eq dr-macsio-game-state 'settling)
+         (dr-macsio-settle-well))
+        ((eq dr-macsio-game-state 'playing)
+         (dr-macsio-plot-piece)
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -289,10 +289,11 @@
+   (defvar-local dr-macsio-frames-per-drop 20)
+   (defvar-local dr-macsio-remaining-drop-frames 0)
+   (defvar-local dr-macsio-inputs nil)
+   (defvar-local dr-macsio-game-state 'playing
+-    "Current state of the game: `playing', `settling' or `gameover'.
+-While `settling', the player has no control and loose pills fall.
++    "Current state of the game: `playing', `clearing', `settling' or `gameover'.
++While `clearing', cleared cells show a starburst. While `settling', loose
++pills fall. The player has no control in either.
+ In `gameover' the timer is stopped until a new game starts.")
+   (defvar-local dr-macsio-viruses-in-well 0
+     "Number of viruses still in the well.")
+   (defvar-local dr-macsio-settle-timer 0
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -295,8 +295,10 @@
+ pills fall. The player has no control in either.
+ In `gameover' the timer is stopped until a new game starts.")
+   (defvar-local dr-macsio-viruses-in-well 0
+     "Number of viruses still in the well.")
++  (defvar-local dr-macsio-clear-timer 0
++    "Ticks remaining until the clearing animation ends.")
+   (defvar-local dr-macsio-settle-timer 0
+     "Ticks remaining until the next settle pass.")
+   (defvar-local dr-macsio-things-in-well nil
+     "Contents of each cell of the well, as a flat vector of
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -46,8 +46,11 @@
+
+   (defconst dr-macsio-game-tick (/ 1.0 30.0)
+     "Time interval between ticks.")
+
++  (defconst dr-macsio-clear-delay 15
++    "Number of ticks the clearing animation lasts.")
++
+   (defconst dr-macsio-settle-delay 10
+     "Number of ticks between passes of the settle run.")
+
+   (defcustom dr-macsio-buffer-width 30
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -165,8 +165,15 @@
+ (defconst dr-macsio-sprite-ids--virus-blue 18)
+
+ (defconst dr-macsio-sprite-ids--blank 19)
+ (defconst dr-macsio-sprite-ids--wall 20)
++
++(defconst dr-macsio-sprite-ids--starburst-min 21)
++(defconst dr-macsio-sprite-ids--starburst-max 23)
++
++(defconst dr-macsio-sprite-ids--starburst-red 21)
++(defconst dr-macsio-sprite-ids--starburst-yellow 22)
++(defconst dr-macsio-sprite-ids--starburst-blue 23)
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-sprite-ids--wall
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -27,8 +27,12 @@
+   (defconst dr-macsio-virus-xbm
+     (expand-file-name "virus.xbm" dr-macsio-dir)
+     "Path to the 16x16 virus XBM sprite.")
+
++  (defconst dr-macsio-starburst-xbm
++    (expand-file-name "starburst.xbm" dr-macsio-dir)
++    "Path to the 16x16 starburst XBM sprite shown while cells are clearing.")
++
+   (defconst dr-macsio-pill-up-xbm
+     (expand-file-name "pill_up.xbm" dr-macsio-dir)
+     "Path to the 16x16 XBM sprite for a pill half with its partner above.")
+
+
+→ Edit dr-macsio.org ▸
+Index: dr-macsio.org
+===================================================================
+--- dr-macsio.org
++++ dr-macsio.org
+@@ -282,8 +282,11 @@
+   		   (dr-macsio-sprite-options-for-pill
+   		    (- c dr-macsio-sprite-ids--pill-right-min) dr-macsio-pill-right-xbm))
+   		  ((and (>= c dr-macsio-sprite-ids--virus-min) (<= c dr-macsio-sprite-ids--virus-max))
+   		   (dr-macsio-sprite-options-for-virus (- c dr-macsio-sprite-ids--virus-min)))
++  		  ((<= dr-macsio-sprite-ids--starburst-min c dr-macsio-sprite-ids--starburst-max)
++  		   (dr-macsio-sprite-options-for-pill
++  		    (- c dr-macsio-sprite-ids--starburst-min) dr-macsio-starburst-xbm))
+   		  ((<= ?A c ?Z)
+   		   (dr-macsio-sprite-options-for-text c))
+   		  (t '(nil nil nil)))))
+       vec))
+
+
+The `'clearing` state and starburst sprites are in `dr-macsio.org`. I haven't loaded or run it.
+
+**Sprites**
+- `starburst.xbm` is wired up as `dr-macsio-starburst-xbm`.
+- There are red, yellow and blue starburst IDs, 21–23, placed after the wall ID so nothing else was renumbered.
+- `dr-macsio-display-options` renders them through `dr-macsio-sprite-options-for-pill` with the starburst file.
+- `dr-macsio-sprite-color` still returns `nil` for starbursts, so they never count toward runs.
+
+**Flow**
+1. **Marking:** `dr-macsio-clear-matches` now replaces each cleared cell with the starburst of its color and sets its link to 0. It still decrements `dr-macsio-viruses-in-well` for viruses and still unlinks the surviving half of a pill.
+2. **Clearing state:** a landing that clears anything calls `dr-macsio-start-clearing`. That sets the state to `'clearing`, sets `dr-macsio-clear-timer` to `dr-macsio-clear-delay`, empties the input queue and activates the null keymap. `dr-macsio-update` calls `dr-macsio-update-clearing` while in this state, and that counts the timer down.
+3. **End of clearing:** `dr-macsio-finish-clearing` empties every starburst cell and then goes to `'settling` through `dr-macsio-start-settling`.
+4. **Virus check:** the "all viruses cleared" game-over check now lives in `dr-macsio-finish-clearing`, so the player sees the viruses burst before `GAME OVER` appears. I removed it from `dr-macsio-clear-matches`.
+
+**Choices to check**
+- **Delay:** you didn't give a value for `dr-macsio-clear-delay`, so I used 15 ticks, about half a second at 30 ticks per second.
+- **Clears during settling:** these now use the same marking and clearing flow, so a chain reaction also shows starbursts before more pills fall. Settling then resumes.
+- **Win check guard:** it requires `dr-macsio-virus-count` to be above 0, so a game started with no viruses doesn't end on its first clear. If you'd rather it end on any clear when the counter is 0, drop that part of the condition.
+
+(Just a heads-up: I moved the project under the dr-macsio subdirectory, the source is now in dr-macsio/README.org. You can ignore dr-macsio/dr-macsio.el, that is the output of org-babel-tangle).
+
+Let's do a bit of cleanup. For our defcustom variables, make dr-macsio a group and sort them under the group.
+
+✱ Grep "defcustom|defgroup" in dr-macsio/README.org (5 matches) ▸
+→ Read dr-macsio/README.org [offset=60, limit=70] ▸
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -95,29 +95,39 @@
+
+   (defconst dr-macsio-settle-delay 10
+     "Number of ticks between passes of the settle run.")
+
++  (defgroup dr-macsio nil
++    "An Emacs knockoff of Dr. Mario."
++    :group 'games
++    :prefix "dr-macsio-")
++
+   (defcustom dr-macsio-buffer-width 30
+     "Width of used portion of buffer."
+-    :type 'natnum)
++    :type 'natnum
++    :group 'dr-macsio)
+
+   (defcustom dr-macsio-buffer-height 22
+     "Height of used portion of buffer."
+-    :type 'natnum)
++    :type 'natnum
++    :group 'dr-macsio)
+
+   (defcustom dr-macsio-well-width 8
+     "Width of playing area."
+-    :type 'natnum)
++    :type 'natnum
++    :group 'dr-macsio)
+
+   (defcustom dr-macsio-well-height 16
+     "Height of playing area."
+-    :type 'natnum)
++    :type 'natnum
++    :group 'dr-macsio)
+
+   (defcustom dr-macsio-virus-count 4
+     "Number of viruses to put in the well at the start of a game.
+ Viruses currently only go in the bottom row, so at most
+ `dr-macsio-well-width' are created."
+-    :type 'natnum)
++    :type 'natnum
++    :group 'dr-macsio)
+ #+END_SRC
+
+ #+RESULTS:
+ : dr-macsio-virus-count
+
+
+`dr-macsio` is now a customization group in `dr-macsio/README.org`, and all five `defcustom`s belong to it. I haven't loaded it.
+
+- **Group:** a `defgroup` named `dr-macsio` sits just above the first `defcustom`. It's nested under the `games` group, and its prefix is `dr-macsio-`. That lets `M-x customize-group RET dr-macsio` find it.
+- **Variables:** `dr-macsio-buffer-width`, `dr-macsio-buffer-height`, `dr-macsio-well-width`, `dr-macsio-well-height` and `dr-macsio-virus-count` each have `:group 'dr-macsio`.
+
+I didn't touch `dr-macsio/dr-macsio.el`, so it needs a re-tangle to pick this up.
+
+`dr-macsio-clear-delay`, `dr-macsio-settle-delay` and `dr-macsio-game-tick` are `defconst`s, so they aren't customizable and aren't in the group. I can turn them into `defcustom`s if you'd like them tweakable.
+
+Looks good. All the #+RESULTS blocks in the code and the result output under them are consequence of running full file evaluation; you can strip those out.
+
+✱ Grep "^#\+RESULTS:" in dr-macsio/README.org (14 matches) ▸
+✱ Shell cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && grep -n -A3 '^#+RESULTS:' README.org | head -80 ▸
+$ cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && grep -n -A3 '^#+RESULTS:' README.org | head -80
+
+✱ Shell cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && python3 -I - <<'EOF' ▸
+import re
+s = open('README.org').read()
+s2, n = re.subn(r'^#\+RESULTS:\n(?:: .*\n)+\n?', '', s, flags=re.M)
+open('README.org','w').write(s2)
+print(n)
+EOF
+grep -c '^#+RESULTS' README.org; git diff --stat -- README.org; sed -n 125,136p README.org
+$ cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && python3 -I - <<'EOF'
+import re
+s = open('README.org').read()
+s2, n = re.subn(r'^#\+RESULTS:\n(?:: .*\n)+\n?', '', s, flags=re.M)
+open('README.org','w').write(s2)
+print(n)
+EOF
+grep -c '^#+RESULTS' README.org; git diff --stat -- README.org; sed -n 125,136p README.org
+
+I removed all 14 `#+RESULTS:` blocks from `dr-macsio/README.org`, each with its `: <name>` output line or lines. I also removed the blank line that followed each block, so the source blocks sit directly above the next heading or paragraph, with one blank line between them. A search now finds no `#+RESULTS` lines left. I didn't change any code or prose.
+
+`git diff --stat` shows 47 deletions and 15 insertions for the file. The insertions are my earlier uncommitted edits (the group and `:group` changes) and not part of this cleanup.
+
+Let's implement dr-macsio-pause-game and dr-macsio-end-game. Have dr-macsio-end-game just transition immediately to the 'gameover state. Pause game should record the current state and then pause the game by moving to a new state 'paused; the paused state kills the timer, sets the null map, and waits for 'p' to be pushed again to unpause the game. Add a "p" key binding to the null map for unpausing (that does nothing if the game is not in 'paused state).
+
+✱ Grep "defvar-keymap dr-macsio-null-map|defun dr-macsio-draw-text|Current state of the game|defvar-local dr-macsio-clear-timer" in dr-macsio/README.org (4 matches) ▸
+→ Read dr-macsio/README.org [offset=163, limit=8] ▸
+→ Read dr-macsio/README.org [offset=358, limit=10] ▸
+→ Read dr-macsio/README.org [offset=950, limit=12] ▸
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -165,8 +165,9 @@
+   (defvar-keymap dr-macsio-null-map
+     :doc "Keymap for Dr. Macsio (between games)."
+     :name 'dr-macsio-null-map
+     "n" #'dr-macsio-start-game
++    "p" #'dr-macsio-unpause-game
+     "q" #'quit-window)
+
+   (define-derived-mode dr-macsio-mode special-mode "Dr. Macsio"
+     "Mode for Dr. Macsio."
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -358,12 +358,16 @@
+   (defvar-local dr-macsio-frames-per-drop 20)
+   (defvar-local dr-macsio-remaining-drop-frames 0)
+   (defvar-local dr-macsio-inputs nil)
+   (defvar-local dr-macsio-game-state 'playing
+-    "Current state of the game: `playing', `clearing', `settling' or `gameover'.
++    "Current state of the game: `playing', `clearing', `settling', `paused'
++or `gameover'.
+ While `clearing', cleared cells show a starburst. While `settling', loose
+ pills fall. The player has no control in either.
+-In `gameover' the timer is stopped until a new game starts.")
++In `paused' and `gameover' the timer is stopped; `paused' resumes the state
++in `dr-macsio-state-before-pause', and `gameover' lasts until a new game starts.")
++  (defvar-local dr-macsio-state-before-pause nil
++    "The value of `dr-macsio-game-state' when the game was paused.")
+   (defvar-local dr-macsio-viruses-in-well 0
+     "Number of viruses still in the well.")
+   (defvar-local dr-macsio-clear-timer 0
+     "Ticks remaining until the clearing animation ends.")
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -958,9 +958,34 @@
+     "Draw TEXT in the grid starting at cell X, Y."
+     (dotimes (i (length text))
+       (gamegrid-set-cell (+ x i) y (aref text i))))
+
++  (defun dr-macsio-end-game ()
++    "End the current game immediately."
++    (interactive)
++    (dr-macsio-game-over))
+
++  (defun dr-macsio-pause-game ()
++    "Pause the game, remembering what state it was in."
++    (interactive)
++    (unless (memq dr-macsio-game-state '(paused gameover))
++      (setq dr-macsio-state-before-pause dr-macsio-game-state)
++      (setq dr-macsio-game-state 'paused)
++      (gamegrid-kill-timer)
++      (use-local-map dr-macsio-null-map)))
++
++  (defun dr-macsio-unpause-game ()
++    "Resume a paused game. Does nothing if the game isn't paused."
++    (interactive)
++    (when (eq dr-macsio-game-state 'paused)
++      (setq dr-macsio-game-state dr-macsio-state-before-pause)
++      ;; Only `playing' gives the player control.
++      (use-local-map (if (eq dr-macsio-game-state 'playing)
++  		       dr-macsio-mode-map
++  		     dr-macsio-null-map))
++      (gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update)))
++
++
+ #+END_SRC
+
+ * Main game entrypoint
+
+
+
+Pause and end-game are implemented in `dr-macsio/README.org`. I haven't loaded or run it.
+
+- **`dr-macsio-end-game`:** it calls `dr-macsio-game-over`, so it goes straight to `'gameover` and shows the GAME OVER text. It's bound to `q` in the game keymap.
+- **`dr-macsio-pause-game`:** it stores the current state in the new `dr-macsio-state-before-pause`, sets the state to `'paused`, kills the timer and activates `dr-macsio-null-map`. It does nothing if the game is already paused or over. It stays on `p` in the game keymap.
+- **`dr-macsio-unpause-game`:** the null map now binds `p` to it. If the state is `'paused`, it restores the recorded state and restarts the timer. If the game isn't paused, it does nothing.
+- **Keymap on resume:** it restores `dr-macsio-mode-map` only if the game was `'playing`. If you paused during clearing or settling, the null map stays, since you have no control in those states.
+- **Docstring:** I updated the `dr-macsio-game-state` docstring to list `'paused`.
+
+You can only pause from `'playing`, because the null map is active in every other state and its `p` unpauses. `p` pressed during clearing or settling does nothing. Say if you'd like pause to work there too.
+
+Pause and unpause should work in all cases except the game being in 'gameover state. Go ahead and alter things so that pause-game pauses if we're not in gameover or pause states and unpauses if we're in pause state (and have pause-game called from both keymaps instead of an unpause-game handler).
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -964,26 +964,24 @@
+     (interactive)
+     (dr-macsio-game-over))
+
+   (defun dr-macsio-pause-game ()
+-    "Pause the game, remembering what state it was in."
++    "Pause the game, or resume it if it is paused. Does nothing after game over."
+     (interactive)
+-    (unless (memq dr-macsio-game-state '(paused gameover))
+-      (setq dr-macsio-state-before-pause dr-macsio-game-state)
+-      (setq dr-macsio-game-state 'paused)
+-      (gamegrid-kill-timer)
+-      (use-local-map dr-macsio-null-map)))
+-
+-  (defun dr-macsio-unpause-game ()
+-    "Resume a paused game. Does nothing if the game isn't paused."
+-    (interactive)
+-    (when (eq dr-macsio-game-state 'paused)
++    (cond
++     ((eq dr-macsio-game-state 'gameover))
++     ((eq dr-macsio-game-state 'paused)
+       (setq dr-macsio-game-state dr-macsio-state-before-pause)
+       ;; Only `playing' gives the player control.
+       (use-local-map (if (eq dr-macsio-game-state 'playing)
+   		       dr-macsio-mode-map
+   		     dr-macsio-null-map))
+-      (gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update)))
++      (gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
++     (t
++      (setq dr-macsio-state-before-pause dr-macsio-game-state)
++      (setq dr-macsio-game-state 'paused)
++      (gamegrid-kill-timer)
++      (use-local-map dr-macsio-null-map))))
+
+
+ #+END_SRC
+
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -165,9 +165,9 @@
+   (defvar-keymap dr-macsio-null-map
+     :doc "Keymap for Dr. Macsio (between games)."
+     :name 'dr-macsio-null-map
+     "n" #'dr-macsio-start-game
+-    "p" #'dr-macsio-unpause-game
++    "p" #'dr-macsio-pause-game
+     "q" #'quit-window)
+
+   (define-derived-mode dr-macsio-mode special-mode "Dr. Macsio"
+     "Mode for Dr. Macsio."
+
+
+`dr-macsio-pause-game` in `dr-macsio/README.org` now toggles, and both keymaps bind `p` to it. I haven't loaded or run it.
+
+- **`'gameover`:** it does nothing.
+- **`'paused`:** it restores the recorded state and restarts the timer. The keymap goes back to `dr-macsio-mode-map` only if the state was `'playing`. After a pause during clearing or settling, it stays on the null map.
+- **Any other state** (`'playing`, `'clearing`, `'settling`): it records the state, sets `'paused`, kills the timer and activates the null map.
+
+I removed `dr-macsio-unpause-game`. The null map's `p` binding now points at `dr-macsio-pause-game`.
+
+Let's add scoring as follows.
+
+- Having a pill stick is 1 point.
+- The first clear is 10 points plus the number of cells cleared (so clearing 4 cells is 14 points). Each additional clear during the settling phase is an additional 10 points (so the first clear is 10 + cells cleared, the second 20 + cells cleared, the third 30, etc). All cells clearing on a given tick of settling count as 1 clear even if they are not contiguous.
+- Each virus cleared is worth 50 points.
+
+Display score on row 4 and colum (+ dr-macsio-well-width 4) as "SCORE: (score number)"
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -969,9 +969,11 @@
+     "Mark runs of 4+ same-colored cells passing through POSITIONS as cleared.
+ POSITIONS is a list of (X . Y) buffer cells that just changed. Cleared cells
+ become starbursts until `dr-macsio-finish-clearing' empties them. Return
+ non-nil if anything was cleared."
+-    (let ((to-clear nil))
++    (let ((to-clear nil)
++  	(cells-cleared 0)
++  	(viruses-cleared 0))
+       (dolist (pos positions)
+         (dolist (dir '((1 . 0) (0 . 1)))
+   	(let ((run (dr-macsio-run-through (car pos) (cdr pos)
+   					  (car dir) (cdr dir))))
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -991,11 +991,13 @@
+   	;; virus is counted once.
+   	(let* ((thing (aref dr-macsio-things-in-well index))
+   	       (color (dr-macsio-sprite-color thing)))
+   	  (when color
++  	    (incf cells-cleared)
+   	    (when (<= dr-macsio-sprite-ids--virus-min thing
+   		      dr-macsio-sprite-ids--virus-max)
+-  	      (decf dr-macsio-viruses-in-well))
++  	      (decf dr-macsio-viruses-in-well)
++  	      (incf viruses-cleared))
+   	    (aset dr-macsio-things-in-well index
+   		  (+ dr-macsio-sprite-ids--starburst-min color))))
+   	(aset dr-macsio-connections-in-well index 0)
+   	;; The other half of this pill (if any) is no longer linked to anything.
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1004,11 +1004,29 @@
+   	(unless (equal offset '(0 . 0))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index partner-x partner-y)
+   		0))))
++      ;; Everything cleared in one call counts as one clear, however many
++      ;; runs it took.
++      (when to-clear
++        (incf dr-macsio-clear-chain)
++        (dr-macsio-add-score (+ (* 10 dr-macsio-clear-chain)
++  			      cells-cleared
++  			      (* 50 viruses-cleared))))
+       ;; Non-nil if anything was cleared.
+       (and to-clear t)))
+
++  (defun dr-macsio-add-score (points)
++    "Add POINTS to the score and redraw it."
++    (incf dr-macsio-score points)
++    (dr-macsio-draw-score))
++
++  (defun dr-macsio-draw-score ()
++    "Draw the score beside the well."
++    (dr-macsio-draw-text (format "SCORE: %d" dr-macsio-score)
++  		       (+ dr-macsio-well-width 4)
++  		       4))
++
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     (setq dr-macsio-piece-x 4)
+     (setq dr-macsio-piece-y 0)
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -817,8 +817,11 @@
+   		(dr-macsio-pill-sprite-for-color color))
+   	  (aset dr-macsio-connections-in-well
+   		(dr-macsio-well-index x y)
+   		link))))
++      ;; A new landing starts a new chain of clears.
++      (setq dr-macsio-clear-chain 0)
++      (dr-macsio-add-score 1)
+       (if (dr-macsio-clear-matches (mapcar (lambda (cell) (cons (nth 0 cell) (nth 1 cell)))
+   					 cells))
+   	;; Something cleared: show the starbursts, then let loose pills
+   	;; fall. The next piece is dropped once settling finishes.
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -456,8 +456,11 @@
+   	(setq dr-macsio-things-in-well (dr-macsio-make-empty-well))
+   	(setq dr-macsio-connections-in-well (dr-macsio-make-empty-connections))
+   	(dr-macsio-put-viruses-in-well)
+   	(setq dr-macsio-inputs nil)
++  	(setq dr-macsio-score 0)
++  	(setq dr-macsio-clear-chain 0)
++  	(dr-macsio-draw-score)
+   	(setq dr-macsio-game-state 'playing)
+   	(setq dr-macsio-settle-timer 0)
+   	(use-local-map dr-macsio-mode-map)
+   	(dr-macsio-drop-new-piece)
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -409,8 +409,12 @@
+   (defvar-local dr-macsio-state-before-pause nil
+     "The value of `dr-macsio-game-state' when the game was paused.")
+   (defvar-local dr-macsio-viruses-in-well 0
+     "Number of viruses still in the well.")
++  (defvar-local dr-macsio-score 0
++    "The player's score.")
++  (defvar-local dr-macsio-clear-chain 0
++    "Number of clears since the last pill landed, including the current one.")
+   (defvar-local dr-macsio-clear-timer 0
+     "Ticks remaining until the clearing animation ends.")
+   (defvar-local dr-macsio-settle-timer 0
+     "Ticks remaining until the next settle pass.")
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -357,9 +357,9 @@
+   		   (dr-macsio-sprite-options-for-virus (- c dr-macsio-sprite-ids--virus-min)))
+   		  ((<= dr-macsio-sprite-ids--starburst-min c dr-macsio-sprite-ids--starburst-max)
+   		   (dr-macsio-sprite-options-for-pill
+   		    (- c dr-macsio-sprite-ids--starburst-min) dr-macsio-starburst-xbm))
+-  		  ((<= ?A c ?Z)
++  		  ((or (<= ?A c ?Z) (<= ?0 c ?9) (= c ?:))
+   		   (dr-macsio-sprite-options-for-text c))
+   		  (t '(nil nil nil)))))
+       vec))
+ #+END_SRC
+
+✱ Grep "capital letter|Letters use" in dr-macsio/README.org (2 matches) ▸
+Put this all under the `* Scoring` header
+
+✱ Grep "^\*+ |defvar-local dr-macsio-score|defvar-local dr-macsio-clear-chain|defun dr-macsio-add-score|defun dr-macsio-draw-score" in dr-macsio/README.org (28 matches) ▸
+A `* Scoring` header already exists at line 1087. I'll look at it before moving anything.
+→ Read dr-macsio/README.org [offset=1075, limit=22] ▸
+→ Read dr-macsio/README.org [offset=1018, limit=25] ▸
+→ Read dr-macsio/README.org [offset=408, limit=12] ▸
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1085,10 +1085,36 @@
+ #+END_SRC
+
+ * Scoring
+
+-#+BEGIN_SRC
++Points are awarded as follows:
++- A pill sticking is worth 1 point.
++- A clear is worth 10 points times its place in the current chain, plus the
++  number of cells it cleared. The first clear after a pill lands is worth
++  10 + cells, the next (during settling) 20 + cells, then 30 + cells, and so on.
++  Everything that clears on one tick counts as a single clear, even if the
++  cells are not contiguous.
++- Each virus cleared is worth an extra 50 points.
+
++The score is drawn on row 4, starting four columns right of the well.
++
++#+BEGIN_SRC elisp
++  (defvar-local dr-macsio-score 0
++    "The player's score.")
++
++  (defvar-local dr-macsio-clear-chain 0
++    "Number of clears since the last pill landed, including the current one.")
++
++  (defun dr-macsio-add-score (points)
++    "Add POINTS to the score and redraw it."
++    (incf dr-macsio-score points)
++    (dr-macsio-draw-score))
++
++  (defun dr-macsio-draw-score ()
++    "Draw the score beside the well."
++    (dr-macsio-draw-text (format "SCORE: %d" dr-macsio-score)
++  		       (+ dr-macsio-well-width 4)
++  		       4))
+ #+END_SRC
+
+ * Main game entrypoint
+
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1024,19 +1024,8 @@
+   			      (* 50 viruses-cleared))))
+       ;; Non-nil if anything was cleared.
+       (and to-clear t)))
+
+-  (defun dr-macsio-add-score (points)
+-    "Add POINTS to the score and redraw it."
+-    (incf dr-macsio-score points)
+-    (dr-macsio-draw-score))
+-
+-  (defun dr-macsio-draw-score ()
+-    "Draw the score beside the well."
+-    (dr-macsio-draw-text (format "SCORE: %d" dr-macsio-score)
+-  		       (+ dr-macsio-well-width 4)
+-  		       4))
+-
+   (defun dr-macsio-drop-new-piece ()
+     "Drop a new piece into the well."
+     (setq dr-macsio-piece-x 4)
+     (setq dr-macsio-piece-y 0)
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -409,12 +409,8 @@
+   (defvar-local dr-macsio-state-before-pause nil
+     "The value of `dr-macsio-game-state' when the game was paused.")
+   (defvar-local dr-macsio-viruses-in-well 0
+     "Number of viruses still in the well.")
+-  (defvar-local dr-macsio-score 0
+-    "The player's score.")
+-  (defvar-local dr-macsio-clear-chain 0
+-    "Number of clears since the last pill landed, including the current one.")
+   (defvar-local dr-macsio-clear-timer 0
+     "Ticks remaining until the clearing animation ends.")
+   (defvar-local dr-macsio-settle-timer 0
+     "Ticks remaining until the next settle pass.")
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -319,10 +319,10 @@
+        (color-tty ,(nth color dr-macsio-tty-colors)))))
+
+
+   (defun dr-macsio-sprite-options-for-text (_char)
+-    "Display options for drawing the capital letter _CHAR in white.
+-Letters use their character code as their sprite ID. The glyph slot is nil,
++    "Display options for drawing the capital letter, digit or colon _CHAR in white.
++Text uses character codes as sprite IDs. The glyph slot is nil,
+ so the character itself is what gets displayed."
+     `(nil
+       ((color-x color-x)
+        (mono-x mono-x)
+
+
+Scoring is implemented in `dr-macsio/README.org`. I haven't loaded or run it. The scoring code itself now sits under the `* Scoring` header.
+
+**Under `* Scoring`**
+- The existing empty `* Scoring` section now has a short explanation of the rules and a proper `#+BEGIN_SRC elisp` block. The block holds the two new variables `dr-macsio-score` and `dr-macsio-clear-chain`, plus `dr-macsio-add-score` and `dr-macsio-draw-score`.
+- `dr-macsio-add-score` increases the score and redraws it. `dr-macsio-draw-score` writes `SCORE: <n>` on row 4, starting at column `dr-macsio-well-width` + 4.
+
+**Hooks elsewhere**
+Three existing functions call into scoring, so they stay where they were:
+- **Landing:** `dr-macsio-stick-piece` resets the chain to 0 and awards 1 point.
+- **Clearing:** `dr-macsio-clear-matches` counts the cells and viruses it clears, ignoring duplicates. If it cleared anything, it adds 1 to the chain and scores `10 × chain + cells cleared + 50 × viruses cleared`. Everything cleared in one call counts as a single clear, so a first clear of 4 cells scores 14. Clears during settling raise the chain, so the next one scores 20 + cells.
+- **New game:** `dr-macsio-start-game` resets the score and the chain, then draws `SCORE: 0`.
+
+**Text display:** the display-options clause for text now covers digits and the colon as well as capitals, and I updated that docstring.
+
+**Heads-up on tangling:** the two score variables are now defined later in the tangled file than some functions that use them. It works at runtime, but byte-compiling may warn about free variables. If that happens, I can move just the `defvar-local`s back up into "Game state".
+
+Let's add handling for next pieces. Put this logic under `* Next pieces`
+
+- At the start of the game, compute a next piece. This is a new head-tail color choice.
+- When we put a new piece in the well, use the next piece and compute a new next piece.
+- Display the next piece on row 2, column (+ dr-macsio-well-width 4) as "NEXT: " and the icon for the next piece (with the properly-colored head pointing right and the properly-colored tail pointing left; you should be able to reuse the pill rendering logic we already have). The next piece should be rendered in a (dr-macsio-plot-next) function under `**Rendering functions` that is only called after we compute a next piece.
+
+✱ Grep "defun dr-macsio-well-cell-sprite|^\* Main game entrypoint|setq dr-macsio-piece-color|\(dr-macsio-drop-new-piece\)\n|^  \t\(dr-macsio-drop-new-piece\)" in dr-macsio/README.org (0 matches) ▸
+✱ Grep "well-cell-sprite|Main game entrypoint|piece-color|drop-new-piece" in dr-macsio/README.org (14 matches) ▸
+→ Read dr-macsio/README.org [offset=555, limit=70] ▸
+→ Read dr-macsio/README.org [offset=1028, limit=12] ▸
+→ Read dr-macsio/README.org [offset=1100, limit=12] ▸
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1103,9 +1103,21 @@
+
+
+ * Next pieces
+
+-#+BEGIN_SRC
++The color choice for the next piece is computed ahead of time and shown beside
++the well. When a piece is put in the well it takes the colors of the next piece,
++and a new next piece is computed (and drawn, by ~dr-macsio-plot-next~ in the
++rendering section).
++
++#+BEGIN_SRC elisp
++  (defvar-local dr-macsio-next-piece-color '(0 . 0)
++    "Colors of the next piece to drop, as (HEAD . TAIL).")
++
++  (defun dr-macsio-compute-next-piece ()
++    "Choose colors for the next piece and display them."
++    (setq dr-macsio-next-piece-color `(,(random 3) . ,(random 3)))
++    (dr-macsio-plot-next))
+ #+END_SRC
+
+ * Main game entrypoint
+
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -590,9 +590,22 @@
+     "Draw TEXT in the grid starting at cell X, Y."
+     (dotimes (i (length text))
+       (gamegrid-set-cell (+ x i) y (aref text i))))
+
++  (defun dr-macsio-plot-next ()
++    "Plot the next piece beside the well, head pointing right and tail left."
++    (let ((x (+ dr-macsio-well-width 4))
++  	(y 2))
++      (dr-macsio-draw-text "NEXT: " x y)
++      ;; The head's partner is to its right, and the tail's is to its left.
++      (gamegrid-set-cell (+ x 6) y
++  		       (dr-macsio-directional-pill-sprite
++  			(car dr-macsio-next-piece-color) 'right))
++      (gamegrid-set-cell (+ x 7) y
++  		       (dr-macsio-directional-pill-sprite
++  			(cdr dr-macsio-next-piece-color) 'left))))
+
++
+   (defun dr-macsio-well-cell-sprite (thing link)
+     "Sprite for a well cell holding THING (a sprite ID or nil) with LINK code.
+   Pills use the variant that points toward their linked half; anything else
+   is drawn as stored."
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1043,9 +1043,10 @@
+     (if (dr-macsio-piece-blocked-p dr-macsio-piece-x
+   				 dr-macsio-piece-y
+   				 dr-macsio-piece-rot)
+         (dr-macsio-game-over)
+-      (setq dr-macsio-piece-color `(,(random 3) . ,(random 3)))
++      (setq dr-macsio-piece-color dr-macsio-next-piece-color)
++      (dr-macsio-compute-next-piece)
+       (setq dr-macsio-remaining-drop-frames dr-macsio-frames-per-drop)))
+
+   (defun dr-macsio-game-over ()
+     "End the game: stop the timer, lock out the player, and say so."
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -462,8 +462,9 @@
+   	(dr-macsio-draw-score)
+   	(setq dr-macsio-game-state 'playing)
+   	(setq dr-macsio-settle-timer 0)
+   	(use-local-map dr-macsio-mode-map)
++  	(dr-macsio-compute-next-piece)
+   	(dr-macsio-drop-new-piece)
+   	(gamegrid-start-timer dr-macsio-game-tick #'dr-macsio-update))
+
+   (defun dr-macsio-init-buffer ()
+
+
+Next pieces are in `dr-macsio/README.org`. I haven't loaded or run it.
+
+**Under `* Next pieces`** (there was already an empty header, now filled in with a short intro and code):
+- `dr-macsio-next-piece-color` is a `defvar-local` that holds the next piece's `(HEAD . TAIL)` colors.
+- `dr-macsio-compute-next-piece` picks two random colors and then calls `dr-macsio-plot-next`. Drawing the next piece only happens right after computing it.
+
+**Hooks elsewhere:**
+- `dr-macsio-start-game` calls `dr-macsio-compute-next-piece` just before the first `dr-macsio-drop-new-piece`. The grid is already initialized by then, so the piece can be drawn.
+- `dr-macsio-drop-new-piece` copies the next piece's colors into `dr-macsio-piece-color` and then computes a new next piece. If the start cells are blocked it goes to game over first, so a failed spawn doesn't use up the next piece.
+
+**`dr-macsio-plot-next`**, in the first block under `** Rendering functions`, draws `NEXT: ` on row 2 starting at column `dr-macsio-well-width` + 4. The head follows at +6 with the right-facing variant, and the tail at +7 with the left-facing variant. Both use `dr-macsio-directional-pill-sprite`.
+
+The row 2, row 4 (score) and row 5 (game over) texts don't overlap. The space in `NEXT: ` is drawn as character 32, like the space in `GAME OVER`, which you said rendered fine.
+
+Let's change up the virus creation logic. Starting from the bottom-left of the well, at each cell (going to the right and then upwards), create a virus with a 40% chance. Create at most dr-macsio-virus-count viruses this way. If we get above y < 5 stop creating viruses (accepting we have created less than dr-macsio-virus-count viruses); make sure the count of viruses displayed reflects the actual number we created.
+
+✱ Grep "dr-macsio-put-viruses-in-well|dr-macsio-virus-count|viruses-in-well" in dr-macsio/README.org (10 matches) ▸
+→ Read dr-macsio/README.org [offset=128, limit=10] ▸
+→ Read dr-macsio/README.org [offset=478, limit=28] ▸
+→ Read dr-macsio/README.org [offset=864, limit=12] ▸
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -480,28 +480,51 @@
+       (gamegrid-set-cell (1+ dr-macsio-well-width) y dr-macsio-sprite-ids--wall))
+     (dotimes (x (+ 2 dr-macsio-well-width))
+       (gamegrid-set-cell x dr-macsio-well-height dr-macsio-sprite-ids--wall)))
+
++  (defconst dr-macsio-virus-chance 40
++    "Percent chance that a virus is created in each cell visited.")
++
++  (defconst dr-macsio-virus-top-row 5
++    "Viruses are never created above this row (y smaller than this).")
++
+   (defun dr-macsio-put-viruses-in-well ()
+-    "Put `dr-macsio-virus-count' viruses in random cells of the bottom row.
+-Each virus gets a random color, avoiding colors that would complete a run
+-of 4 and clear immediately."
+-    (let ((y (1- dr-macsio-well-height))
+-  	(columns (number-sequence 1 dr-macsio-well-width)))
+-      (setq dr-macsio-viruses-in-well (min dr-macsio-virus-count dr-macsio-well-width))
+-      (dotimes (_ dr-macsio-viruses-in-well)
+-        (let* ((x (nth (random (length columns)) columns))
+-  	     (start (random 3))
+-  	     (index (dr-macsio-well-index x y)))
+-  	(setq columns (delq x columns))
+-  	(catch 'placed
+-  	  (dotimes (i 3)
+-  	    (aset dr-macsio-things-in-well index
+-  		  (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
+-  	    ;; Viruses never connect to anything.
+-  	    (aset dr-macsio-connections-in-well index 0)
+-  	    (when (< (length (dr-macsio-run-through x y 1 0)) 4)
+-  	      (throw 'placed t))))))))
++    "Put up to `dr-macsio-virus-count' viruses in the well.
++Starting at the bottom left, visit cells going right and then up. Each
++cell gets a virus with probability `dr-macsio-virus-chance' percent. Stop
++at the count or when we would go above `dr-macsio-virus-top-row'. Record how
++many viruses were actually created in `dr-macsio-viruses-in-well'."
++    (let ((placed 0)
++  	(y (1- dr-macsio-well-height)))
++      (while (and (< placed dr-macsio-virus-count)
++  		(>= y dr-macsio-virus-top-row))
++        (let ((x 1))
++  	(while (and (<= x dr-macsio-well-width)
++  		    (< placed dr-macsio-virus-count))
++  	  (when (and (< (random 100) dr-macsio-virus-chance)
++  		     (dr-macsio-place-virus x y))
++  	    (incf placed))
++  	  (incf x)))
++        (decf y))
++      (setq dr-macsio-viruses-in-well placed)))
++
++  (defun dr-macsio-place-virus (x y)
++    "Put a virus of random color at buffer cell X, Y. Return non-nil if placed.
++Colors that would complete a run of 4 (and so clear immediately) are skipped."
++    (let ((start (random 3))
++  	(index (dr-macsio-well-index x y))
++  	(placed nil))
++      (dotimes (i 3)
++        (unless placed
++  	(aset dr-macsio-things-in-well index
++  	      (+ dr-macsio-sprite-ids--virus-min (mod (+ start i) 3)))
++  	(if (and (< (length (dr-macsio-run-through x y 1 0)) 4)
++  		 (< (length (dr-macsio-run-through x y 0 1)) 4))
++  	    (setq placed t)
++  	  (aset dr-macsio-things-in-well index nil))))
++      ;; Viruses never connect to anything.
++      (aset dr-macsio-connections-in-well index 0)
++      placed))
+ #+END_SRC
+
+
+ ** Input handlers
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -130,11 +130,10 @@
+     :type 'natnum
+     :group 'dr-macsio)
+
+   (defcustom dr-macsio-virus-count 4
+-    "Number of viruses to put in the well at the start of a game.
+-Viruses currently only go in the bottom row, so at most
+-`dr-macsio-well-width' are created."
++    "Maximum number of viruses to put in the well at the start of a game.
++Fewer are created if the well fills up to its virus limit first."
+     :type 'natnum
+     :group 'dr-macsio)
+ #+END_SRC
+
+
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -131,9 +131,10 @@
+     :group 'dr-macsio)
+
+   (defcustom dr-macsio-virus-count 4
+     "Maximum number of viruses to put in the well at the start of a game.
+-Fewer are created if the well fills up to its virus limit first."
++Fewer are created if the random placement reaches the top of the virus area
++first."
+     :type 'natnum
+     :group 'dr-macsio)
+ #+END_SRC
+
+
+
+I rewrote virus creation in `dr-macsio/README.org`. I haven't loaded or run it.
+
+**How it works**
+- `dr-macsio-put-viruses-in-well` starts at the bottom-left cell and goes right along each row, then moves up a row. Each cell gets a virus with a 40% chance.
+- It stops when it has created `dr-macsio-virus-count` viruses or the scan would go above row 5 (y < 5). It can end up with fewer than the count.
+- `dr-macsio-viruses-in-well` is set to the number actually created. That's the value the game-over check uses.
+- The two numbers are constants, `dr-macsio-virus-chance` (40) and `dr-macsio-virus-top-row` (5), so they're easy to change.
+
+**Colors:** the new `dr-macsio-place-virus` picks a random color and skips any that would complete a run of 4. It now checks vertical runs as well as horizontal ones, since viruses can stack. At most two colors can be blocked, so one always fits.
+
+**Other changes**
+- I updated the `dr-macsio-virus-count` docstring to say it's a maximum.
+- Nothing displays the virus count yet. The game-over check is the only thing that reads it.
+- The "win" check in `dr-macsio-finish-clearing` still only runs if `dr-macsio-virus-count` is above 0. A game that created no viruses would end on its first clear. With 40% odds over 11 rows, that's very unlikely.
+
+Good. Let's add a display of the virus count. "Viruses: #", and it should go below score.
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -508,9 +508,10 @@
+   		     (dr-macsio-place-virus x y))
+   	    (incf placed))
+   	  (incf x)))
+         (decf y))
+-      (setq dr-macsio-viruses-in-well placed)))
++      (setq dr-macsio-viruses-in-well placed)
++      (dr-macsio-draw-viruses)))
+
+   (defun dr-macsio-place-virus (x y)
+     "Put a virus of random color at buffer cell X, Y. Return non-nil if placed.
+ Colors that would complete a run of 4 (and so clear immediately) are skipped."
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -1054,8 +1054,10 @@
+   		(dr-macsio-well-index partner-x partner-y)
+   		0))))
+       ;; Everything cleared in one call counts as one clear, however many
+       ;; runs it took.
++      (when (> viruses-cleared 0)
++        (dr-macsio-draw-viruses))
+       (when to-clear
+         (incf dr-macsio-clear-chain)
+         (dr-macsio-add-score (+ (* 10 dr-macsio-clear-chain)
+   			      cells-cleared
+
+→ Edit dr-macsio/README.org ▸
+Index: dr-macsio/README.org
+===================================================================
+--- dr-macsio/README.org
++++ dr-macsio/README.org
+@@ -619,8 +619,15 @@
+     "Draw TEXT in the grid starting at cell X, Y."
+     (dotimes (i (length text))
+       (gamegrid-set-cell (+ x i) y (aref text i))))
+
++  (defun dr-macsio-draw-viruses ()
++    "Draw the number of viruses left in the well, below the score."
++    ;; Padded so a shorter number overwrites a longer one.
++    (dr-macsio-draw-text (format "VIRUSES: %-3d" dr-macsio-viruses-in-well)
++  		       (+ dr-macsio-well-width 4)
++  		       6))
++
+   (defun dr-macsio-plot-next ()
+     "Plot the next piece beside the well, head pointing right and tail left."
+     (let ((x (+ dr-macsio-well-width 4))
+   	(y 2))
+
+
+I added a virus count display in `dr-macsio/README.org`. I haven't loaded or run it.
+
+- **Drawing:** `dr-macsio-draw-viruses` is in the rendering section. It draws `VIRUSES: <n>` starting at column `dr-macsio-well-width` + 4. The number is padded to three characters, so going from 10 to 9 doesn't leave a stray `0` behind.
+- **When it updates:** it's drawn once after the viruses are placed at the start of a game. It's drawn again whenever a clear removes at least one virus, at the moment the cells turn into starbursts.
+- **Row 6, not row 5:** row 4 is the score, but row 5 is where `GAME OVER` appears. The 9-character game-over text would partly overwrite the 10-character virus text, so I put the count on row 6. Say if you'd rather move one of them.
+- **Capitals:** I wrote `VIRUSES:` in capitals rather than `Viruses:`, because the text sprites only cover capitals, digits and the colon. That also matches `SCORE:` and `NEXT:`.
+
+We seem to have a bug; when I press 'p' to pause and then 'p' again, I get the note "Buffer is readonly" instead of the game unpausing.
+
+✱ Grep "defvar-keymap|"p"|dr-macsio-pause-game|dr-macsio-unpause" in dr-macsio/README.org (5 matches) ▸
+✱ Grep "defvar-keymap|"p"|unpause" in dr-macsio/dr-macsio.el (4 matches) ▸
+✱ Shell cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && which emacs && emacs --batch -l dr-macsio.el --eval '(princ (list (lookup-key dr-macsio-null-map "p") (lookup-key dr-macsio-mode-map "p")))' 2>&1 | tail -5 ▸
+$ cd /home/mtomczak/.emacs.d/emacs_config/dr-macsio && which emacs && emacs --batch -l dr-macsio.el --eval '(princ (list (lookup-key dr-macsio-null-map "p") (lookup-key dr-macsio-mode-map "p")))' 2>&1 | tail -5
+
+I couldn't reproduce this, and I don't think the bug is in the code. I think your running Emacs has a stale null keymap.
+
+**What I checked:** I loaded `dr-macsio/dr-macsio.el` in a fresh batch Emacs and looked up `p` in both keymaps. `dr-macsio-null-map` and `dr-macsio-mode-map` both map it to `dr-macsio-pause-game`, and so does the current `README.org`.
+
+**Why I suspect a stale keymap:** `defvar-keymap` expands to a `defvar`, which doesn't overwrite a variable that already has a value. If `dr-macsio-null-map` was defined earlier in your session, before `p` was added to it, re-evaluating the block won't update it. The null map has no parent, so an unbound `p` falls through to `self-insert-command`. That's what produces "Buffer is read-only". It also fits that the first `p` works, because `dr-macsio-mode-map` already had `p` bound to pause.
+
+**To check:** in the game buffer, run `M-: (lookup-key dr-macsio-null-map "p")`. If it returns `nil` or a number, the map is stale. If it returns `dr-macsio-pause-game`, the cause is something else and I'll look further.
+
+**To fix for now:** run `M-: (makunbound 'dr-macsio-null-map)` and `M-: (makunbound 'dr-macsio-mode-map)`, then re-evaluate the keybindings block. Restarting Emacs also works. Then start a new game, because the old buffer's local map still points at the old keymap.
+
+If you re-evaluate blocks often while developing, I can change both keymaps so they refresh on every evaluation. That means a `defvar` plus `setq` with `define-keymap`, in place of `defvar-keymap`. Want me to do that?
+
