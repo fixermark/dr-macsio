@@ -1404,6 +1404,4 @@ Emacs modules like to have specification of where the module ends.
 I (Mark) wrote version 1 of this over a holiday break on a train and then
 between quality time with family. Consultation with Gemini (on train) and heavy
 use of Claude via Opencode (claude-agent/sonnet) was used to develop this, and I
-have a blog post about the experience at
-
-** TODO link to blog post here
+have a blog post about the experience at [[https://blog.fixermark.com/posts/2026/dr-macsio-and-claude/][my project blog]].
