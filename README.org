@@ -1395,10 +1395,10 @@ Emacs modules like to have specification of where the module ends.
 
 - I found some nice explainers for gamegrid done by [[https://mibl.vannilla.org/@vanni][Alessio Vanni]]:
 
-  https://vannilla.org/write/1533394929/article.html
-  https://vannilla.org/write/1533740728/article.html
-  https://vannilla.org/write/1533913392/article.html
-  https://vannilla.org/write/1535488871/article.html
+- https://vannilla.org/write/1533394929/article.html
+- https://vannilla.org/write/1533740728/article.html
+- https://vannilla.org/write/1533913392/article.html
+- https://vannilla.org/write/1535488871/article.html
 
 * AI disclosure
 I (Mark) wrote version 1 of this over a holiday break on a train and then
