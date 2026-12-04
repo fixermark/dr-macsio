@@ -6,7 +6,7 @@ This file is the source code; it uses org-babel's
 
 * Installation
 
-Run ~M-x org-babel-tangle~ and then ~(load-file "dr-macsio.el")~.
+Run ~M-x org-babel-tangle~ and then ~(load-file "dr-macsio.el")~, then ~M-x dr-macsio~.
 
 * License and header
 
